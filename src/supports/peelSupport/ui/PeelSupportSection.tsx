@@ -108,8 +108,11 @@ export function PeelSupportSection({ activeModelId, canRun, onBusyChange, onProg
     const [showSettings, setShowSettings] = React.useState(false);
     const [showAdvanced, setShowAdvanced] = React.useState(false);
     const [running, setRunning] = React.useState(false);
-    const [outcome, setOutcome] = React.useState<PeelRunOutcome | null>(null);
-    const [error, setError] = React.useState<string | null>(null);
+    // Report and error belong to the model they were computed for; another active model shows neither.
+    const [result, setResult] = React.useState<{ modelId: string; outcome: PeelRunOutcome } | null>(null);
+    const [failure, setFailure] = React.useState<{ modelId: string; message: string } | null>(null);
+    const outcome = result && result.modelId === activeModelId ? result.outcome : null;
+    const error = failure && failure.modelId === activeModelId ? failure.message : null;
     const [showDetails, setShowDetails] = React.useState(false);
 
     const update = (next: Partial<PeelSupportParams>) => {
@@ -120,19 +123,20 @@ export function PeelSupportSection({ activeModelId, canRun, onBusyChange, onProg
 
     const run = (mode: 'plan' | 'check') => {
         if (!activeModelId || running) return;
+        const modelId = activeModelId;
         void (async () => {
             if (mode === 'plan' && onBeforeRun && !(await onBeforeRun())) return;
             setRunning(true);
-            setError(null);
+            setFailure(null);
             onBusyChange(true);
             try {
                 const out = mode === 'plan'
-                    ? await runPeelSupports(activeModelId, params, (p) => onProgress(p))
-                    : await checkCurrentSupports(activeModelId, params, (p) => onProgress(p));
-                setOutcome(out);
+                    ? await runPeelSupports(modelId, params, (p) => onProgress(p))
+                    : await checkCurrentSupports(modelId, params, (p) => onProgress(p));
+                setResult({ modelId, outcome: out });
             } catch (e) {
                 console.error('[PeelSupport] run failed:', e);
-                setError(e instanceof Error ? e.message : String(e));
+                setFailure({ modelId, message: e instanceof Error ? e.message : String(e) });
             } finally {
                 onProgress(null);
                 onBusyChange(false);

@@ -80,12 +80,30 @@ export const PEEL_SUPPORT_CONSTRAINTS = {
     liftSpeedMmMin: { min: 1, max: 100000 },
 } as const;
 
+/** Bounds for the advanced numbers (stored settings and the Advanced group); anything outside is clamped. */
+export const PEEL_SUPPORT_ADVANCED_CONSTRAINTS = {
+    peelPressureRefNPerMm2: { min: 0.001, max: 1 },
+    referenceLiftSpeedMmMin: { min: 1, max: 100000 },
+    islandOneTipLenMm: { min: 0.1, max: 50 },
+    islandThinWidthMm: { min: 0.1, max: 50 },
+    shaftTipRatio: { min: 1, max: 10 },
+    shaftSlenderness: { min: 1, max: 200 },
+    partGreenStrengthNPerMm2: { min: 0.01, max: 1000 },
+    minBridgeSpanMm: { min: 0.1, max: 20 },
+    minTipSpacingMm: { min: 0.1, max: 20 },
+    suctionVoidFactor: { min: 0, max: 10 },
+    braceHeightMm: { min: 0, max: 1000 },
+    analysisPxMm: { min: 0.05, max: 1 },
+    maxCandidateAngleDeg: { min: 1, max: 90 },
+    maxRounds: { min: 1, max: 20 },
+} as const;
+
 function clampNum(value: unknown, fallback: number, min: number, max: number): number {
     const n = typeof value === 'number' && Number.isFinite(value) ? value : fallback;
     return Math.min(max, Math.max(min, n));
 }
 
-/** Merge a partial block over the defaults and clamp the user-facing numbers. */
+/** Merge a partial block over the defaults and clamp every number (user-facing and advanced). */
 export function normalizePeelSupportParams(input?: Partial<PeelSupportParams> | null): PeelSupportParams {
     const d = createDefaultPeelSupportParams();
     const p: PeelSupportParams = { ...d, ...(input ?? {}) };
@@ -102,8 +120,17 @@ export function normalizePeelSupportParams(input?: Partial<PeelSupportParams> | 
         medium: clampNum(tips.medium, d.tipContactMm.medium, 0.1, 2),
         heavy: clampNum(tips.heavy, d.tipContactMm.heavy, 0.1, 2),
     };
-    p.coverageCurve = Array.isArray(p.coverageCurve) && p.coverageCurve.length > 0
-        ? [...p.coverageCurve].sort((a, b) => a[1] - b[1])
+    for (const key of Object.keys(PEEL_SUPPORT_ADVANCED_CONSTRAINTS) as Array<keyof typeof PEEL_SUPPORT_ADVANCED_CONSTRAINTS>) {
+        const b = PEEL_SUPPORT_ADVANCED_CONSTRAINTS[key];
+        p[key] = clampNum(p[key], d[key], b.min, b.max);
+    }
+    p.maxRounds = Math.round(p.maxRounds);
+    const curve = Array.isArray(p.coverageCurve)
+        ? p.coverageCurve.filter((pt): pt is [number, number] => Array.isArray(pt)
+            && Number.isFinite(pt[0]) && Number.isFinite(pt[1]) && pt[0] > 0 && pt[1] >= 0)
+        : [];
+    p.coverageCurve = curve.length > 0
+        ? curve.map((pt) => [pt[0], pt[1]] as [number, number]).sort((a, b) => a[1] - b[1])
         : d.coverageCurve;
     return p;
 }
