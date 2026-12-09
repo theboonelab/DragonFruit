@@ -19,7 +19,7 @@ import { accelerateGeometry, initializeBVH } from '../../src/utils/bvh';
 import { createDefaultSettings } from '../../src/supports/Settings/types';
 import { setSettings } from '../../src/supports/Settings/state';
 import { clearHistory } from '../../src/history/historyStore';
-import { getSnapshot, resetKickstandsInState, resetStore } from '../../src/supports/state';
+import { getSnapshot, resetKickstandsInState, resetStore, setSnapshot } from '../../src/supports/state';
 import { registerSupportHistoryHandlers } from '../../src/supports/history/useSupportHistoryHandlers';
 import { setModelMesh } from '../../src/supports/autoSupport/meshStore';
 import { registerMeshForAutoBrace } from '../../src/supports/autoBracing/meshGeometryStore';
@@ -36,7 +36,8 @@ import {
 import { rasterizeSoup } from '../../src/supports/peelSupport/layerStack';
 import { tipsFromSupportState } from '../../src/supports/peelSupport/tips';
 import { checkerTips, computePeelSupportPlan } from '../../src/supports/peelSupport/peelPlan';
-import { checkerSummary, runChecker, type CheckerReport } from '../../src/supports/peelSupport/checker/checker';
+import { checkerSummary, computePlateContact, runChecker, type CheckerReport, type PlateContact } from '../../src/supports/peelSupport/checker/checker';
+import { slicerSupportSoup } from '../../src/supports/peelSupport/plateGeometry';
 import type { SupportState } from '../../src/supports/types';
 
 // Run from the repo root (the import hooks need it anyway).
@@ -82,6 +83,7 @@ interface Row {
     thinColumns?: number;
     readBackCorrections?: number;
     maxCountedVsBuiltMm?: number;
+    plate?: PlateContact;
     supports: number;
     tips: number;
     violations: Record<string, number>;
@@ -166,10 +168,11 @@ async function stockRun(f: Fixture): Promise<Row> {
         const plan = runAutoPlaceRequest(payload);
         const ms = performance.now() - t0;
         const state = plan?.support ?? getSnapshot();
+        const plate = plateOf(f, state);
         const params = normalizePeelSupportParams();
         const stack = rasterizeSoup(f.positions, { pxMm: params.analysisPxMm, layerHeightMm: LAYER_MM });
         const report = runChecker({ positions: f.positions, stack, params, tips: checkerTips(tipsFromSupportState(state, f.name)) });
-        return { ...rowFrom(f.name, 'stock', report, countSupports(state, f.name), ms), detail: checkerSummary(report) };
+        return { ...rowFrom(f.name, 'stock', report, countSupports(state, f.name), ms), plate, detail: checkerSummary(report) };
     } finally {
         dispose();
     }
@@ -186,6 +189,12 @@ function peelOnce(f: Fixture, holdLevel: HoldLevel, style: SupportStyle) {
     } finally {
         dispose();
     }
+}
+
+/** Plate contact from the slicer's own support + raft triangles (store set to the result). */
+function plateOf(f: Fixture, state: SupportState): PlateContact {
+    setSnapshot(state);
+    return computePlateContact(f.positions, slicerSupportSoup(f.name, f.positions, LAYER_MM), LAYER_MM);
 }
 
 function signature(state: SupportState, modelId: string): string {
@@ -214,6 +223,7 @@ for (const f of fixtures) {
             thinColumns: s.thinColumns.length,
             readBackCorrections: s.readBackCorrections,
             maxCountedVsBuiltMm: s.maxCountedVsBuiltMm,
+            plate: plateOf(f, res.plan.support),
         });
         row.detail = {
             summary: s, text: checkerSummary(res.report),
@@ -242,10 +252,10 @@ const lowest = (r: Row) => {
     return v.length ? Math.min(...v) : null;
 };
 const viol = (r: Row) => Object.entries(r.violations).filter(([, n]) => n > 0).map(([k, n]) => `${k}:${n}`).join(' ') || 'none';
-console.log('\n| fixture | planner | level | style | tips | supports | violations | of them not reported unsatisfiable | lowest margin | cannot be made safe | thickened columns | tips larger than style | time ms |');
-console.log('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
+console.log('\n| fixture | planner | level | style | tips | supports | violations | of them not reported unsatisfiable | lowest margin | cannot be made safe | thickened columns | tips larger than style | plate contact mm² (supports + raft / part) | time ms |');
+console.log('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|');
 for (const r of rows) {
-    console.log(`| ${r.fixture} | ${r.planner} | ${r.level ?? '—'} | ${r.style ?? '—'} | ${r.tips} | ${r.supports} | ${viol(r)} | ${r.unexplained ?? '—'} | ${fmt(lowest(r))} | ${r.unsatisfiable} | ${r.thickenedColumns ?? '—'} | ${r.tipsLargerThanStyle ?? '—'} | ${r.ms.toFixed(0)} |`);
+    console.log(`| ${r.fixture} | ${r.planner} | ${r.level ?? '—'} | ${r.style ?? '—'} | ${r.tips} | ${r.supports} | ${viol(r)} | ${r.unexplained ?? '—'} | ${fmt(lowest(r))} | ${r.unsatisfiable} | ${r.thickenedColumns ?? '—'} | ${r.tipsLargerThanStyle ?? '—'} | ${r.plate ? `${r.plate.totalMm2.toFixed(1)} (${r.plate.supportsMm2.toFixed(1)} / ${r.plate.partMm2.toFixed(1)})` : '—'} | ${r.ms.toFixed(0)} |`);
 }
 mkdirSync(join(HERE, 'out'), { recursive: true });
 writeFileSync(join(HERE, 'out', `${outName}.json`), JSON.stringify(rows.map(({ detail, ...r }) => ({ ...r, detail })), null, 2));

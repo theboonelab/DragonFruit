@@ -17,10 +17,17 @@ import { balance, type BalancePlate } from './balance';
 import { MinHeap } from './heap';
 import { buildLayerGaps, type LayerGaps } from './holes';
 import { downFacingRecords, meshMinima } from './mesh';
+import { computePlateContact, type PlateContact } from './plate';
+
+export { computePlateContact, type PlateContact } from './plate';
 
 export interface CheckerTip { id: string; x: number; y: number; z: number; contactDiameterMm: number; grounded: boolean }
 export interface CheckerUnsatisfiable { layer: number; z: number; rule: string; shortfallN?: number; text: string }
-export interface CheckerInput { positions: Float32Array; stack: LayerStack; tips: CheckerTip[]; params: PeelSupportParams; unsatisfiable?: CheckerUnsatisfiable[] }
+export interface CheckerInput {
+    positions: Float32Array; stack: LayerStack; tips: CheckerTip[]; params: PeelSupportParams; unsatisfiable?: CheckerUnsatisfiable[];
+    /** Supports + raft as world triangles, as the slicer gets them (omitted: plate contact counts the part only). */
+    supportSoup?: Float32Array | null;
+}
 export type CheckerRule = 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g';
 export interface CheckerViolation { rule: CheckerRule; layerFrom: number; layerTo: number; layer: number; z: number; x: number; y: number; body: number; value?: number; pixels?: number; text: string }
 export interface CheckerMargin { value: number; layer: number; z: number }
@@ -40,7 +47,9 @@ export interface CheckerReport {
     suctionCups: SuctionCup[];
     peakForceN: number;
     peakForceLayer: number;
+    /** Plate contact total (= plateContact.totalMm2). */
     plateContactAreaMm2: number;
+    plateContact: PlateContact;
     tipCount: number;
     groundedTipCount: number;
     unattachedTips: string[];
@@ -792,8 +801,7 @@ export function runChecker(input: CheckerInput): CheckerReport {
     const counts = { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0 } as Record<CheckerRule, number>;
     for (const v of violations) counts[v.rule]++;
 
-    let plateN = 0;
-    if (s.onPlate && L > 0) for (let i = 0; i < s.runs[0].length; i += 3) plateN += s.runs[0][i + 2] - s.runs[0][i + 1];
+    const plate = computePlateContact(input.positions, input.supportSoup ?? null, h);
 
     return {
         ok: violations.length === 0,
@@ -808,7 +816,8 @@ export function runChecker(input: CheckerInput): CheckerReport {
         suctionCups,
         peakForceN: peakForce,
         peakForceLayer: peakLayer,
-        plateContactAreaMm2: plateN * pa,
+        plateContactAreaMm2: plate.totalMm2,
+        plateContact: plate,
         tipCount: input.tips.length,
         groundedTipCount: input.tips.filter((t) => t.grounded).length,
         unattachedTips: tips.filter((t) => t.layer < 0).map((t) => t.tip.id),
@@ -1018,8 +1027,16 @@ export function checkerSummary(report: CheckerReport): string {
     }
     for (const c of report.suctionCups) lines.push(c.text);
     if (report.counts.g > 0) lines.push(countLine(report, 'g'));
-    lines.push(`Peak pull ${report.peakForceN.toFixed(1)} N at layer ${report.peakForceLayer}; plate/raft contact area ${report.plateContactAreaMm2.toFixed(1)} mm² (report only)`);
+    lines.push(`Peak pull ${report.peakForceN.toFixed(1)} N at layer ${report.peakForceLayer}`);
+    lines.push(plateContactLine(report.plateContact));
     return lines.join('\n');
+}
+
+/** Plain-language plate contact line (report only, no pass/fail). */
+export function plateContactLine(c: PlateContact): string {
+    return c.withSupports
+        ? `Plate contact (first layer): ${c.totalMm2.toFixed(1)} mm² — raft + support feet ${c.supportsMm2.toFixed(1)} mm², part ${c.partMm2.toFixed(1)} mm² (report only)`
+        : `Plate contact (first layer): part ${c.partMm2.toFixed(1)} mm²; raft and support feet not counted (report only)`;
 }
 
 /** The report as JSON, with non-finite numbers written as "inf" / "-inf" / "nan". */

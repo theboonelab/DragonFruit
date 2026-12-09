@@ -129,6 +129,10 @@ export interface RasterizeOptions {
     layerHeightMm: number;
     /** Pad the grid by this many pixels on every side (default 2). */
     padPx?: number;
+    /** Layer 0 starts here instead of at the soup's lowest point (e.g. 0 = the plate). */
+    zBaseMm?: number;
+    /** Slice only this many layers (default: up to the soup's top). */
+    layerCount?: number;
 }
 
 /**
@@ -149,8 +153,8 @@ export function rasterizeSoup(positions: Float32Array, opts: RasterizeOptions): 
     const originYMax = b.maxY + pad * px;
     const width = Math.max(1, Math.ceil((b.maxX - b.minX) / px) + 2 * pad);
     const height = Math.max(1, Math.ceil((b.maxY - b.minY) / px) + 2 * pad);
-    const layerCount = Math.max(1, Math.ceil((b.maxZ - b.minZ) / h - 1e-9));
-    const zBase = b.minZ;
+    const zBase = opts.zBaseMm ?? b.minZ;
+    const layerCount = opts.layerCount ?? Math.max(1, Math.ceil((b.maxZ - zBase) / h - 1e-9));
 
     // Per-triangle z range and winding sign, triangles sorted by zmin for the sweep.
     const zmin = new Float64Array(triCount);

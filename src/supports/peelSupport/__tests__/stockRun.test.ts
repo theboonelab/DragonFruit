@@ -13,7 +13,7 @@ import { getAutoSupportPresetsServerSnapshot } from '../../Settings/autoSupportP
 import { SIZING_BANDS } from '../../autoSupport/settings';
 import { createDefaultAutoBracingSettings } from '../../autoBracing/settings';
 import { clearHistory } from '../../../history/historyStore';
-import { getSnapshot, resetKickstandsInState, resetStore } from '../../state';
+import { getSnapshot, resetKickstandsInState, resetStore, setSnapshot } from '../../state';
 import { registerSupportHistoryHandlers } from '../../history/useSupportHistoryHandlers';
 import { setModelMesh } from '../../autoSupport/meshStore';
 import { registerMeshForAutoBrace } from '../../autoBracing/meshGeometryStore';
@@ -23,7 +23,8 @@ import {
 } from '../params';
 import { checkerTips, columnShortfalls, computePeelSupportPlan, type PeelRunResult } from '../peelPlan';
 import { rasterizeSoup } from '../layerStack';
-import { runChecker } from '../checker/checker';
+import { computePlateContact, runChecker } from '../checker/checker';
+import { slicerSupportSoup } from '../plateGeometry';
 import { tipsFromSupportState } from '../tips';
 import { PEEL_AUTO_BRACING, PEEL_SIZING_BANDS, PEEL_STOCK_AUTO_SUPPORT } from '../stockInputs';
 
@@ -184,5 +185,28 @@ test('styles, flat disc (medium): thick < standard < fine, each within 20% of co
         const want = hold.standard / hold[s];
         const got = n[s] / n.standard;
         assert.ok(Math.abs(got / want - 1) <= 0.2, `${s}/standard: ${got.toFixed(3)} vs ${want.toFixed(3)}`);
+    }
+});
+
+test('plate contact from the slicer geometry: a lifted part counts feet + raft; a part on the plate counts its first layer', () => {
+    const params = normalizePeelSupportParams({ holdLevel: 'medium' });
+    for (const [name, lifted] of [['flat-disc', true], ['bridge', false]] as const) {
+        const r = runOn(name, params);
+        setSnapshot(r.plan.support);
+        const soup = fx.get(name)!.positions;
+        const supports = slicerSupportSoup(name, soup, 0.05);
+        assert.ok(supports.length > 0, `${name}: the slicer geometry has feet / raft in the first layer`);
+        const c = computePlateContact(soup, supports, 0.05);
+        assert.ok(c.totalMm2 > 0 && c.supportsMm2 > 0, `${name}: ${JSON.stringify(c)}`);
+        if (lifted) {
+            assert.equal(c.partMm2, 0);
+        } else {
+            const own = rasterizeSoup(soup, { pxMm: c.pxMm, layerHeightMm: 0.05 });
+            let n = 0;
+            for (let i = 0; i < own.runs[0].length; i += 3) n += own.runs[0][i + 2] - own.runs[0][i + 1];
+            const area = n * c.pxMm * c.pxMm;
+            assert.ok(Math.abs(c.partMm2 - area) <= 0.05 * area, `${name}: part ${c.partMm2} vs first layer ${area}`);
+            assert.ok(c.totalMm2 >= c.partMm2);
+        }
     }
 });

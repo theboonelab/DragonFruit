@@ -7,16 +7,19 @@ import { getSettings } from '../Settings/state';
 import { getSnapshot } from '../state';
 import { commitAutoPlacePlan } from '../autoSupport/autoPlace';
 import { getModelSourceMesh } from '../autoSupport/meshStore';
-import { resolvedSizingBandsForRun } from '../autoSupport/parameterSizing';
 import { modelMeshKey, serializeModelMesh } from '../autoSupport/autoPlace.worker.shared';
 import type { AutoPlaceResult } from '../autoSupport/types';
 import { getActiveMaterialProfile } from '@/features/profiles/profileStore';
 import { DEFAULT_LIFT_SPEED_MM_MIN, normalizePeelSupportParams, type PeelSupportParams } from './params';
 import { runPeelOnMesh, type PeelWorkerPayload, type PeelWorkerResponse, type PeelWorkerResult } from './peelSupport.worker.shared';
 import type { PeelRunSummary } from './peelPlan';
-import type { CheckerReport } from './checker/checker';
+import { computePlateContact, type CheckerReport } from './checker/checker';
+import { worldSoupFromMesh } from './layerStack';
+import { slicerSupportSoup } from './plateGeometry';
+import { PEEL_AUTO_BRACING, PEEL_SIZING_BANDS, peelAutoSupportSettings } from './stockInputs';
 
-export const PEEL_SUPPORT_STORAGE_KEY = 'dragonfruit.peelSupport.settings.v1';
+/** v2 (2026-12-09 amendment): hold level, support style, per-style strength. v1 values are not carried over. */
+export const PEEL_SUPPORT_STORAGE_KEY = 'dragonfruit.peelSupport.settings.v2';
 const FALLBACK_LAYER_MM = 0.05;
 
 /** The user's peel-support settings (everything but lift speed, which comes from the material). */
@@ -118,13 +121,15 @@ function request(target: Worker, payload: PeelWorkerPayload, onProgress?: (p: { 
 function buildPayload(modelId: string, mode: PeelWorkerPayload['mode'], params: PeelSupportParams, layerHeightMm: number): PeelWorkerPayload {
     const mesh = getModelSourceMesh(modelId);
     if (!mesh) throw new Error('peel-aware supports: the model has no mesh yet');
+    // The stock machinery gets fixed values only (stockInputs.ts); the worker installs them again.
+    const app = getSettings();
     return {
         mode,
         params,
         layerHeightMm,
         modelId,
-        sizingBands: resolvedSizingBandsForRun(getSettings().autoSupport.sizingPreset),
-        appSettings: getSettings(),
+        sizingBands: { ...PEEL_SIZING_BANDS },
+        appSettings: { ...app, autoSupport: peelAutoSupportSettings(params.style), autoBracing: { ...PEEL_AUTO_BRACING } },
         baseState: getSnapshot(),
         mesh: serializeModelMesh(mesh),
         meshKey: modelMeshKey(mesh),
@@ -146,6 +151,25 @@ async function runRequest(payload: PeelWorkerPayload, onProgress?: (p: { phase: 
     return runPeelOnMesh(mesh, payload.modelId, payload.baseState, payload.mode, payload.params, payload.layerHeightMm, onProgress);
 }
 
+/**
+ * Plate contact from the geometry the slicer exports (main thread: support store, raft
+ * settings, printer, material), written into the report. Report only: a failure leaves
+ * the checker's part-only number and logs.
+ */
+function addPlateContact(modelId: string, report: CheckerReport, layerHeightMm: number): void {
+    try {
+        const mesh = getModelSourceMesh(modelId);
+        if (!mesh) return;
+        mesh.updateMatrixWorld();
+        const modelSoup = worldSoupFromMesh(mesh);
+        const plate = computePlateContact(modelSoup, slicerSupportSoup(modelId, modelSoup, layerHeightMm), layerHeightMm);
+        report.plateContact = plate;
+        report.plateContactAreaMm2 = plate.totalMm2;
+    } catch (e) {
+        console.warn('[PeelSupport] plate contact from slicer geometry failed (part only):', e);
+    }
+}
+
 export interface PeelRunOutcome {
     result: AutoPlaceResult | null;
     summary: PeelRunSummary | null;
@@ -164,6 +188,7 @@ export async function runPeelSupports(
     const params = normalizePeelSupportParams({ ...settings, liftSpeedMmMin: inputs.liftSpeedMmMin });
     const out = await runRequest(buildPayload(modelId, 'plan', params, inputs.layerHeightMm), onProgress);
     const result = commitAutoPlacePlan(out.plan);
+    addPlateContact(modelId, out.report, inputs.layerHeightMm);
     console.log('[PeelSupport]', out.summary ? JSON.stringify({ ...out.summary, unsatisfiable: out.summary.unsatisfiable.length }) : '',
         `checker ok=${out.report.ok} violations=${out.report.violations.length}`);
     return { result, summary: out.summary, report: out.report, inputs, mode: 'plan' };
@@ -178,6 +203,7 @@ export async function checkCurrentSupports(
     const inputs = printInputs();
     const params = normalizePeelSupportParams({ ...settings, liftSpeedMmMin: inputs.liftSpeedMmMin });
     const out = await runRequest(buildPayload(modelId, 'check', params, inputs.layerHeightMm), onProgress);
+    addPlateContact(modelId, out.report, inputs.layerHeightMm);
     console.log('[PeelSupport] check', `ok=${out.report.ok} tips=${out.report.tipCount} violations=${out.report.violations.length}`);
     return { result: null, summary: null, report: out.report, inputs, mode: 'check' };
 }
