@@ -20,6 +20,7 @@ import {
     checkCurrentSupports, loadPeelSupportSettings, printInputs, runPeelSupports, savePeelSupportSettings, type PeelRunOutcome,
 } from '../peelSupportClient';
 import { modelHasSupports, removeAllModelSupports } from '../replace';
+import { supportProbe } from './probe';
 
 export interface PeelSupportSectionProps {
     activeModelId: string | null;
@@ -178,6 +179,13 @@ export function PeelSupportSection({
         () => (activeModelId ? modelHasSupports(supportState, activeModelId) : false),
         [supportState, activeModelId],
     );
+
+    // Read-only probe for the in-app proof (patch tools over the WebView debug port).
+    React.useEffect(() => {
+        const w = window as unknown as { __dfPeelSupportProbe?: () => unknown };
+        w.__dfPeelSupportProbe = () => supportProbe(activeModelId);
+        return () => { delete w.__dfPeelSupportProbe; };
+    }, [activeModelId]);
 
     const update = (next: Partial<PeelSupportParams>) => {
         const p = normalizePeelSupportParams({ ...params, ...next });

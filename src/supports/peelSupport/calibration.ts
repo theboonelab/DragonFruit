@@ -1,18 +1,24 @@
 /**
- * Calibration plate (overview stage 5): one print that sets Support strength
- * (`tip_hold_area`) for this resin, with a bridge ladder for Max bridge span and an
- * arm ladder for Max overhang. Supports are part of the geometry (fixed tip count and
- * size), so the plate prints as-is with no auto-support. Overlapping shells are fine:
- * the app's slicer fills with non-zero winding (union).
+ * Calibration plate v2 (SUPPORT-OVERVIEW.md §11, replaces stage 5's plate): one print
+ * that sets Support strength (`tip_hold_area`) per style for this resin — one row of 8
+ * discs per style, each disc on 4 tips with that style's built tip and column — plus a
+ * bridge ladder for Max bridge span and an arm ladder for Max overhang. Supports are part
+ * of the geometry (fixed tip count and size), so the plate prints as-is with no
+ * auto-support. Overlapping shells are fine: the app's slicer fills with non-zero winding.
  */
 import { concatSoups, lathe, prismXZ } from './fixtures';
+import { defaultTipHoldArea, STYLE_SPECS, type SupportStyle } from './params';
 
 export const CAL = {
-    /** Tips per disc and their contact diameter (the 0.4 mm reference tip). */
     tipsPerDisc: 4,
-    tipContactMm: 0.4,
-    /** Area one tip would have to hold for each disc to survive (mm²): disc area = 4 × this. */
-    perTipAreasMm2: [4, 6, 8, 10, 12.5, 15, 20, 25],
+    /** Disc area = tipsPerDisc × factor × the style's default Support strength. */
+    factors: [0.4, 0.6, 0.8, 1, 1.25, 1.5, 2, 2.5],
+    /** Disc rows, back to front; the tally bars at each row's left end: fine 1, standard 2, thick 3. */
+    rows: ['thick', 'standard', 'fine'] as readonly SupportStyle[],
+    bars: { fine: 1, standard: 2, thick: 3 } as Readonly<Record<SupportStyle, number>>,
+    /** Cone from the column to the contact (the app's tip length). */
+    tipLengthMm: 2.5,
+    tipSegments: 48,
     bridgeSpansMm: [2, 4, 6, 8, 10, 12],
     armLengthsMm: [1, 2, 3, 4, 5, 6],
     raftMm: 1.0,
@@ -21,69 +27,143 @@ export const CAL = {
     discThicknessMm: 1.5,
     slabThicknessMm: 1.0,
     referenceLiftMmMin: 240,
+    /** Whole plate at most this (the printer's plate is 132 × 80 mm). */
+    maxXMm: 125,
+    maxYMm: 75,
 } as const;
 
-export interface CalDisc { index: number; perTipAreaMm2: number; areaMm2: number; diameterMm: number; x: number; y: number }
+export interface CalDisc {
+    style: SupportStyle;
+    /** 1..8 from the row's marked (left) end. */
+    index: number;
+    factor: number;
+    /** Support strength this disc reads off when it is the largest that held (mm², at 240 mm/min). */
+    supportStrengthMm2: number;
+    areaMm2: number;
+    diameterMm: number;
+    tipDiameterMm: number;
+    shaftDiameterMm: number;
+    x: number;
+    y: number;
+    tips: Array<{ x: number; y: number }>;
+}
+export interface CalRow { style: SupportStyle; bars: number; y: number; xLeft: number; xRight: number }
 export interface CalBridge { index: number; spanMm: number; x0: number; x1: number; y: number }
 export interface CalArm { index: number; lengthMm: number; xRoot: number; y: number }
-export interface CalibrationPlate { positions: Float32Array; discs: CalDisc[]; bridges: CalBridge[]; arms: CalArm[]; marker: { x: number; y: number } }
+export interface CalibrationPlate {
+    positions: Float32Array;
+    rows: CalRow[];
+    discs: CalDisc[];
+    bridges: CalBridge[];
+    arms: CalArm[];
+}
 
 function box(x0: number, x1: number, y0: number, y1: number, z0: number, z1: number): Float32Array {
     return prismXZ([[x0, z0], [x1, z0], [x1, z1], [x0, z1]], y0, y1);
 }
 
-export function buildCalibrationPlate(): CalibrationPlate {
-    const soups: Float32Array[] = [];
-    const z = CAL.specimenZ;
-    const top = z + CAL.slabThicknessMm;
-    const rTip = CAL.tipContactMm / 2;
+const GAP = 3;
+const ROW_GAP = 3;
+const MARGIN = 1.5;
+/** Room at each strip's left end for its mark. */
+const MARK_ROOM = 7;
 
-    // Row A: discs on four 0.4 mm tips each, smallest at the marker end (left, −x).
-    const yA = 15;
-    const discs: CalDisc[] = [];
-    const gap = 4;
-    const diameters = CAL.perTipAreasMm2.map((a) => 2 * Math.sqrt((CAL.tipsPerDisc * a) / Math.PI));
-    let x = -(diameters.reduce((s, d) => s + d, 0) + gap * (diameters.length - 1)) / 2;
+/** Tally bars at a strip's left end: 0.8 mm wide, 4 mm long, 2 mm proud of the raft. */
+function bars(n: number, xLeft: number, y: number): Float32Array[] {
+    const out: Float32Array[] = [];
+    for (let i = 0; i < n; i++) {
+        const x0 = xLeft + 1 + i * 1.6;
+        out.push(box(x0, x0 + 0.8, y - 2, y + 2, CAL.raftMm - 0.1, CAL.raftMm + 2));
+    }
+    return out;
+}
+
+function discRowHalfHeight(style: SupportStyle): number {
+    const A = defaultTipHoldArea(style);
+    const dMax = 2 * Math.sqrt((CAL.tipsPerDisc * CAL.factors[CAL.factors.length - 1] * A) / Math.PI);
+    return dMax / 2 + MARGIN;
+}
+
+function discRow(style: SupportStyle, y: number, soups: Float32Array[], discs: CalDisc[]): CalRow {
+    const z = CAL.specimenZ;
+    const spec = STYLE_SPECS[style];
+    const A = defaultTipHoldArea(style);
+    const rTip = spec.builtContactMm / 2;
+    const rShaft = spec.shaftMm / 2;
+    const diameters = CAL.factors.map((f) => 2 * Math.sqrt((CAL.tipsPerDisc * f * A) / Math.PI));
+    const width = diameters.reduce((s, d) => s + d, 0) + GAP * (diameters.length - 1);
+    let x = -width / 2;
     diameters.forEach((d, i) => {
-        const cx = x + d / 2;
         const R = d / 2;
-        discs.push({ index: i + 1, perTipAreaMm2: CAL.perTipAreasMm2[i], areaMm2: CAL.tipsPerDisc * CAL.perTipAreasMm2[i], diameterMm: d, x: cx, y: yA });
-        soups.push(lathe([[0, z], [R, z], [R, z + CAL.discThicknessMm], [0, z + CAL.discThicknessMm]], 128, cx, yA));
+        const cx = x + R;
         const rt = 0.55 * R;
+        const tips: Array<{ x: number; y: number }> = [];
+        soups.push(lathe([[0, z], [R, z], [R, z + CAL.discThicknessMm], [0, z + CAL.discThicknessMm]], 128, cx, y));
         for (let t = 0; t < CAL.tipsPerDisc; t++) {
             const a = Math.PI / 4 + (t * 2 * Math.PI) / CAL.tipsPerDisc;
-            // Column r 0.6 from inside the raft, cone to the 0.4 mm contact at the disc underside, 0.1 mm into the disc.
-            soups.push(lathe([[0, CAL.raftMm - 0.5], [0.6, CAL.raftMm - 0.5], [0.6, z - 1.4], [rTip, z], [rTip, z + 0.1], [0, z + 0.1]], 24,
-                cx + rt * Math.cos(a), yA + rt * Math.sin(a)));
+            const tx = cx + rt * Math.cos(a), ty = y + rt * Math.sin(a);
+            tips.push({ x: tx, y: ty });
+            // Column from inside the raft, cone to the style's built contact at the disc underside, 0.1 mm into the disc.
+            soups.push(lathe([
+                [0, CAL.raftMm - 0.5], [rShaft, CAL.raftMm - 0.5], [rShaft, z - CAL.tipLengthMm],
+                [rTip, z], [rTip, z + 0.1], [0, z + 0.1],
+            ], CAL.tipSegments, tx, ty));
         }
-        x += d + gap;
+        discs.push({
+            style, index: i + 1, factor: CAL.factors[i], supportStrengthMm2: CAL.factors[i] * A,
+            areaMm2: CAL.tipsPerDisc * CAL.factors[i] * A, diameterMm: d,
+            tipDiameterMm: spec.builtContactMm, shaftDiameterMm: spec.shaftMm, x: cx, y, tips,
+        });
+        x += d + GAP;
     });
-    const xA0 = discs[0].x - discs[0].diameterMm / 2 - 2;
-    const xA1 = discs[discs.length - 1].x + discs[discs.length - 1].diameterMm / 2 + 2;
-    const maxR = Math.max(...diameters) / 2;
-    soups.push(box(xA0 - 6, xA1, yA - maxR - 1.5, yA + maxR + 1.5, 0, CAL.raftMm));
-    // Orientation marker: a 3 mm cube at the small-disc end.
-    const marker = { x: xA0 - 3.5, y: yA };
-    soups.push(box(marker.x - 1.5, marker.x + 1.5, yA - 1.5, yA + 1.5, CAL.raftMm - 0.1, CAL.raftMm + 3));
+    const xLeft = -width / 2 - MARK_ROOM, xRight = width / 2 + 2;
+    const half = discRowHalfHeight(style);
+    soups.push(box(xLeft, xRight, y - half, y + half, 0, CAL.raftMm));
+    soups.push(...bars(CAL.bars[style], xLeft, y));
+    return { style, bars: CAL.bars[style], y, xLeft, xRight };
+}
 
-    // Row B: bridge ladder, posts 2 mm wide, slab 3 mm wide and 1 mm thick, nothing under the span.
-    const yB = -2, halfB = 1.5, post = 2;
+/** A 3 mm cube on a strip's left end (bridge and arm rows). */
+function cube(xLeft: number, y: number): Float32Array {
+    return box(xLeft + 1.5, xLeft + 4.5, y - 1.5, y + 1.5, CAL.raftMm - 0.1, CAL.raftMm + 3);
+}
+
+export function buildCalibrationPlate(): CalibrationPlate {
+    const soups: Float32Array[] = [];
+    const discs: CalDisc[] = [];
+    const rows: CalRow[] = [];
+    const z = CAL.specimenZ;
+    const top = z + CAL.slabThicknessMm;
+
+    const halfB = 1.5, post = 2, halfC = 1.5, postC = 3, gapC = 5;
+    const stripHalfB = halfB + 2, stripHalfC = halfC + 2;
+    const halves = [...CAL.rows.map(discRowHalfHeight), stripHalfB, stripHalfC];
+    const total = halves.reduce((s, h) => s + 2 * h, 0) + ROW_GAP * (halves.length - 1);
+    // Row centres, back (+y) to front.
+    let edge = total / 2;
+    const centres = halves.map((h) => { const c = edge - h; edge -= 2 * h + ROW_GAP; return c; });
+
+    CAL.rows.forEach((style, i) => rows.push(discRow(style, centres[i], soups, discs)));
+
+    // Bridge ladder: posts 2 mm wide, slab 3 mm wide and 1 mm thick, nothing under the span.
+    const yB = centres[CAL.rows.length];
     const bridges: CalBridge[] = [];
     const widthsB = CAL.bridgeSpansMm.map((s) => s + 2 * post);
-    x = -(widthsB.reduce((s, w) => s + w, 0) + gap * (widthsB.length - 1)) / 2;
+    const totalB = widthsB.reduce((s, w) => s + w, 0) + 4 * (widthsB.length - 1);
+    let x = -totalB / 2;
     CAL.bridgeSpansMm.forEach((span, i) => {
         const x0 = x, x1 = x + post + span + post;
         soups.push(box(x0, x0 + post, yB - halfB, yB + halfB, CAL.raftMm - 0.5, top));
         soups.push(box(x1 - post, x1, yB - halfB, yB + halfB, CAL.raftMm - 0.5, top));
         soups.push(box(x0 + post - 0.05, x1 - post + 0.05, yB - halfB, yB + halfB, z, top));
         bridges.push({ index: i + 1, spanMm: span, x0: x0 + post, x1: x1 - post, y: yB });
-        x = x1 + gap;
+        x = x1 + 4;
     });
-    soups.push(box(-widthsB.reduce((s, w) => s + w, 0) / 2 - gap * (widthsB.length - 1) / 2 - 2,
-        widthsB.reduce((s, w) => s + w, 0) / 2 + gap * (widthsB.length - 1) / 2 + 2, yB - halfB - 2, yB + halfB + 2, 0, CAL.raftMm));
+    soups.push(box(-totalB / 2 - MARK_ROOM, totalB / 2 + 2, yB - stripHalfB, yB + stripHalfB, 0, CAL.raftMm));
+    soups.push(cube(-totalB / 2 - MARK_ROOM, yB));
 
-    // Row C: arm ladder, 3 mm posts with arms sticking out in +x.
-    const yC = -16, halfC = 1.5, postC = 3, gapC = 5;
+    // Arm ladder: 3 mm posts with arms sticking out in +x; raft under the posts only.
+    const yC = centres[CAL.rows.length + 1];
     const arms: CalArm[] = [];
     const widthsC = CAL.armLengthsMm.map((l) => postC + l);
     const totalC = widthsC.reduce((s, w) => s + w, 0) + gapC * (widthsC.length - 1);
@@ -94,10 +174,10 @@ export function buildCalibrationPlate(): CalibrationPlate {
         arms.push({ index: i + 1, lengthMm: len, xRoot: x + postC, y: yC });
         x += postC + len + gapC;
     });
-    // Raft strip under the posts only (the arms must hang free over the plate).
-    soups.push(box(-totalC / 2 - 2, totalC / 2 + 2, yC - halfC - 2, yC + halfC + 2, 0, CAL.raftMm));
+    soups.push(box(-totalC / 2 - MARK_ROOM, totalC / 2 + 2, yC - stripHalfC, yC + stripHalfC, 0, CAL.raftMm));
+    soups.push(cube(-totalC / 2 - MARK_ROOM, yC));
 
-    return { positions: concatSoups(...soups), discs, bridges, arms, marker };
+    return { positions: concatSoups(...soups), rows, discs, bridges, arms };
 }
 
 /** Support strength from the largest disc that stayed on its tips: area / tips × lift factor. */
@@ -106,37 +186,51 @@ export function supportStrengthFromDisc(areaMm2: number, liftSpeedMmMin: number)
     return (areaMm2 / CAL.tipsPerDisc) * f;
 }
 
+const STYLE_TITLE: Record<SupportStyle, string> = { thick: 'Thick', standard: 'Standard', fine: 'Fine' };
+const round2 = (v: number) => Math.round(v * 100) / 100;
+
 /** Plain-language reading guide, with this plate's numbers. */
 export function calibrationHowToRead(plate: CalibrationPlate): string {
     const L: string[] = [];
-    L.push('# Calibration plate — how to read it');
+    L.push('# Calibration plate v2 — how to read it');
     L.push('');
     L.push('Print `calibration-plate.stl` as it is: it carries its own supports. Do not add supports, do not hollow, keep it flat on the plate. Use the resin and material profile you want to calibrate, at its normal lift speed.');
     L.push('');
-    L.push('The 3 mm cube marks the left end. Three rows, front to back as seen from the cube side:');
+    L.push('The plate has five strips. Each strip has a mark at its left end; everything on a strip grows from left to right.');
     L.push('');
-    L.push('## Row 1 — discs (sets Support strength)');
-    L.push('');
-    L.push(`Each disc stands on ${CAL.tipsPerDisc} tips of ${CAL.tipContactMm} mm. Discs grow left to right. After the print, find the **largest disc still attached to all its tips**; read its Support strength below. If your lift speed is not 240 mm/min, multiply by (lift ÷ 240), kept between 0.5 and 2.`);
-    L.push('');
-    L.push('| Disc (from the cube) | Diameter mm | Support strength if it is the largest that held |');
+    L.push('| Strip (back to front) | Mark at the left end | Sets |');
     L.push('|---|---|---|');
-    for (const d of plate.discs) L.push(`| ${d.index} | ${d.diameterMm.toFixed(1)} | ${d.perTipAreaMm2} |`);
+    for (const r of plate.rows) L.push(`| ${STYLE_TITLE[r.style]} discs | ${r.bars} bar${r.bars > 1 ? 's' : ''} | Support strength — ${r.style} |`);
+    L.push('| Bridges | cube | Max bridge span |');
+    L.push('| Arms | cube | Max overhang |');
     L.push('');
-    L.push('All discs held → the true number is above the last one: keep the last value. Disc 1 failed → resin or exposure problem, not a support setting: fix exposure first.');
+    for (const r of plate.rows) {
+        const row = plate.discs.filter((d) => d.style === r.style);
+        L.push(`## ${STYLE_TITLE[r.style]} discs (${r.bars} bar${r.bars > 1 ? 's' : ''}) — sets Support strength — ${r.style}`);
+        L.push('');
+        L.push(`Each disc stands on ${CAL.tipsPerDisc} ${r.style} tips (${row[0].tipDiameterMm.toFixed(2)} mm contact on ${row[0].shaftDiameterMm} mm columns, as the app builds them). Find the **largest disc still attached to all ${CAL.tipsPerDisc} of its tips** and enter its number as Support strength — ${r.style}.`);
+        L.push('');
+        L.push('| Disc (from the bars) | Diameter mm | Support strength if it is the largest that held |');
+        L.push('|---|---|---|');
+        for (const d of row) L.push(`| ${d.index} | ${d.diameterMm.toFixed(1)} | ${round2(d.supportStrengthMm2)} |`);
+        L.push('');
+    }
+    L.push('All discs of a row held → the true number is above the last one: enter the last value. Disc 1 of a row failed → resin or exposure problem, not a support setting: fix exposure first. If your lift speed is not 240 mm/min, multiply each number by (lift ÷ 240), kept between 0.5 and 2.');
     L.push('');
-    L.push('## Row 2 — bridges (sets Max bridge span)');
+    L.push('## Bridges (cube) — sets Max bridge span');
     L.push('');
     L.push('Bridges of rising span between two posts, nothing under them. **Max bridge span = the longest bridge whose underside is flat with no sag or strings.**');
     L.push('');
     L.push(`Spans left to right: ${plate.bridges.map((b) => `${b.spanMm} mm`).join(', ')}.`);
     L.push('');
-    L.push('## Row 3 — arms (sets Max overhang)');
+    L.push('## Arms (cube) — sets Max overhang');
     L.push('');
     L.push('Arms sticking out from posts, nothing under them. **Max overhang = the longest arm whose tip edge is square and complete (no curl, no missing edge).**');
     L.push('');
     L.push(`Arm lengths left to right: ${plate.arms.map((a) => `${a.lengthMm} mm`).join(', ')}.`);
     L.push('');
-    L.push('Enter the three numbers in the panel under Peel settings. Keep Safety factor at 1.5 unless the calibrated supports are still too many.');
+    L.push('## Enter the numbers');
+    L.push('');
+    L.push('In the Auto Supports panel open Peel settings and enter the three Support strength numbers, Max bridge span and Max overhang. **Then set Hold to Medium** (the app never switches it for you).');
     return `${L.join('\n')}\n`;
 }
