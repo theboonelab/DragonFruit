@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildFixtures } from '../fixtures';
 import { rasterizeSoup, type LayerStack } from '../layerStack';
-import { normalizePeelSupportParams, tipCapacity } from '../params';
+import {
+    HOLD_LEVELS, normalizePeelSupportParams, styleContactMm, SUPPORT_STYLES, tipCapacity, type PeelSupportParams,
+} from '../params';
 import { idealPlacer, planPeelSupports, type InputTip, type PeelPlanResult, type TipPlacer } from '../planner';
 import { runChecker, type CheckerReport } from '../checker/checker';
 
@@ -15,12 +17,12 @@ function stackOf(name: string): LayerStack {
     return stacks.get(name)!;
 }
 
-function plan(name: string, placer: TipPlacer = idealPlacer(), existingTips: InputTip[] = []): { plan: PeelPlanResult; report: CheckerReport } {
+function plan(name: string, placer: TipPlacer = idealPlacer(), existingTips: InputTip[] = [], p: PeelSupportParams = params): { plan: PeelPlanResult; report: CheckerReport } {
     const positions = fx.get(name)!.positions;
     const stack = stackOf(name);
-    const result = planPeelSupports({ positions, params, existingTips, placer, layerHeightMm: 0.05, stack });
+    const result = planPeelSupports({ positions, params: p, existingTips, placer, layerHeightMm: 0.05, stack });
     const report = runChecker({
-        positions, stack, params, unsatisfiable: result.unsatisfiable,
+        positions, stack, params: p, unsatisfiable: result.unsatisfiable,
         tips: result.tips.map((t) => ({ id: t.id, x: t.x, y: t.y, z: t.z, contactDiameterMm: t.d, grounded: t.grounded })),
     });
     return { plan: result, report };
@@ -88,10 +90,26 @@ test('P7: a cap on a thin stem gets tips under the cap, above the neck', () => {
     assert.equal(report.counts.g, 0);
 });
 
-test('every fixture comes out clean with an ideal placer', () => {
+test('every fixture comes out clean with an ideal placer (hold level medium)', () => {
+    const medium = normalizePeelSupportParams({ holdLevel: 'medium' });
     for (const name of fx.keys()) {
-        const { report } = plan(name);
+        const { report } = plan(name, idealPlacer(), [], medium);
         assert.equal(report.ok, true, `${name}: ${report.violations.map((v) => v.text).join('; ')}`);
+    }
+});
+
+test('every fixture, level and style: each checker violation is one the planner reported unsatisfiable', () => {
+    for (const holdLevel of HOLD_LEVELS) {
+        for (const style of SUPPORT_STYLES) {
+            const p = normalizePeelSupportParams({ holdLevel, style });
+            for (const name of fx.keys()) {
+                const { plan: r, report } = plan(name, idealPlacer(), [], p);
+                for (const v of report.violations) {
+                    const explained = r.unsatisfiable.some((u) => u.rule === v.rule && u.layer >= v.layerFrom && u.layer <= v.layerTo);
+                    assert.ok(explained, `${name} ${holdLevel}/${style}: (${v.rule}) ${v.text}`);
+                }
+            }
+        }
     }
 });
 
@@ -125,15 +143,16 @@ test('a placer that refuses everything leaves no violation unexplained', () => {
     }
 });
 
-test('tips step up to heavy when the planner runs out of places', () => {
+test('tips step up one style (standard → thick) when the planner runs out of places', () => {
     // Allow the geometric passes, refuse every force-pass tip: only step-up can help.
     const placer: TipPlacer = {
         place: (req) => (['P5', 'P6', 'P7'].includes(req.source) ? null
             : { x: req.x, y: req.y, z: req.z, diameterMm: req.diameterMm, grounded: true }),
-        upgrade: (_t, d) => d,
+        upgrade: (_t, _s, d) => d,
     };
     const { plan: p } = plan('flat-disc', placer);
     assert.ok(p.stats.upgrades > 0);
-    assert.ok(p.tips.some((t) => t.d === params.tipContactMm.heavy));
+    assert.ok(p.tips.some((t) => t.d === styleContactMm('thick') && t.style === 'thick'));
+    assert.ok(p.tips.every((t) => t.d <= styleContactMm('thick')), 'nothing above thick');
     assert.ok(p.tips.filter((t) => t.source === 'existing').length === 0);
 });

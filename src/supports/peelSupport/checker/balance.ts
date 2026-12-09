@@ -3,7 +3,8 @@
  * load point spread over the anchors as a rigid plate in bending.
  */
 
-export interface BalanceTip { x: number; y: number; d: number }
+/** A tip anchor: position, built contact diameter, and its strength limit (N/mm² of contact). */
+export interface BalanceTip { x: number; y: number; d: number; limit: number }
 
 /** Plate pixels of one region: moments over the pixel centres, and its row runs as (y, first x, last x) centre triples. */
 export interface BalancePlate {
@@ -33,7 +34,6 @@ export function balance(
     loadX: number,
     loadY: number,
     fDesign: number,
-    tipStrengthNPerMm2: number,
     greenNPerMm2: number,
 ): BalanceResult {
     const pa = pxMm * pxMm;
@@ -69,7 +69,7 @@ export function balance(
     for (const t of tips) {
         const s = base + beta * (t.x - cx) + gamma * (t.y - cy);
         sigmaTips.push(s);
-        const u = (s + (t.d / 2) * grad) / tipStrengthNPerMm2;
+        const u = (s + (t.d / 2) * grad) / t.limit;
         if (u > maxU) { maxU = u; worstX = t.x; worstY = t.y; }
     }
     // σ is linear in the pixel centre, so a run's maximum is at one of its ends.

@@ -10,7 +10,9 @@
  * solid pixels (overhang depth) and fresh pixels (patches, coverage).
  */
 import { colOfX, layerMidZ, layerOfZ, rowOfY, type LayerStack } from '../layerStack';
-import { coverageRadius, peelPressure, tipCapacity, tipStrength, type PeelSupportParams } from '../params';
+import {
+    coverageRadius, peelPressure, STYLE_MATCH_TOLERANCE_MM, STYLE_SPECS, SUPPORT_STYLES, type PeelSupportParams,
+} from '../params';
 import { balance, type BalancePlate } from './balance';
 import { MinHeap } from './heap';
 import { buildLayerGaps, type LayerGaps } from './holes';
@@ -87,6 +89,8 @@ interface TipState {
     /** Padded indices of the tip pixels inside the grid. */
     pixels: number[];
     cap: number;
+    /** Strength limit (N/mm² of contact) for the balance rule. */
+    limit: number;
 }
 
 interface LayerFail { layer: number; value: number; x: number; y: number; body: number; pixels: number; text: string }
@@ -94,6 +98,28 @@ interface OpenRun { from: number; to: number; root: number; pixels: number; wors
 
 /** Higher value is worse for distances (b–d), lower for margins (e–g). */
 const higherIsWorse = (rule: CheckerRule) => rule === 'b' || rule === 'c' || rule === 'd';
+
+/**
+ * Overview §1, recomputed here on purpose (no planner code): capacity (N) of a tip of
+ * built contact diameter d = peel_pressure_ref × hold_area(d); hold_area(d) = the matching
+ * style's support strength when d is within 0.02 mm of its built diameter, else the
+ * nearest style's scaled by (d / d_style)².
+ */
+export function checkerTipCapacity(p: PeelSupportParams, d: number): number {
+    let nearest = SUPPORT_STYLES[0];
+    for (const s of SUPPORT_STYLES) {
+        const ds = STYLE_SPECS[s].builtContactMm;
+        if (Math.abs(d - ds) <= STYLE_MATCH_TOLERANCE_MM + 1e-9) return p.peelPressureRefNPerMm2 * p.tipHoldAreaMm2[s];
+        if (Math.abs(d - ds) < Math.abs(d - STYLE_SPECS[nearest].builtContactMm) - 1e-12) nearest = s;
+    }
+    const r = d / STYLE_SPECS[nearest].builtContactMm;
+    return p.peelPressureRefNPerMm2 * p.tipHoldAreaMm2[nearest] * r * r;
+}
+
+/** Strength limit (N/mm² of contact) of a tip of built diameter d: capacity / contact area. */
+export function checkerTipStrength(p: PeelSupportParams, d: number): number {
+    return checkerTipCapacity(p, d) / (Math.PI * (d / 2) * (d / 2));
+}
 
 function addFail(map: Map<number, LayerFail>, rule: CheckerRule, root: number, f: LayerFail): void {
     const old = map.get(root);
@@ -113,7 +139,7 @@ export function runChecker(input: CheckerInput): CheckerReport {
     const N = S * (H + 2 * PAD);
     const pa = px * px;
     const pp = peelPressure(p);
-    const ts = tipStrength(p);
+    const sf = p.safetyFactors[p.holdLevel];
     const green = p.partGreenStrengthNPerMm2;
     const fv = p.suctionVoidFactor;
     const zmid = (k: number) => layerMidZ(s, k);
@@ -133,7 +159,7 @@ export function runChecker(input: CheckerInput): CheckerReport {
     const attachSpan = Math.ceil(1.0 / h - 1e-9);
     for (const tip of input.tips) {
         const tc = colOfX(s, tip.x), tr = rowOfY(s, tip.y);
-        const st: TipState = { tip, layer: -1, col: -1, row: -1, region: -1, pixels: [], cap: tipCapacity(p, tip.contactDiameterMm) };
+        const st: TipState = { tip, layer: -1, col: -1, row: -1, region: -1, pixels: [], cap: checkerTipCapacity(p, tip.contactDiameterMm), limit: checkerTipStrength(p, tip.contactDiameterMm) };
         const k0 = layerOfZ(s, tip.z);
         for (let k = k0; k <= Math.min(L - 1, k0 + attachSpan) && st.layer < 0; k++) {
             let best = Infinity;
@@ -677,15 +703,18 @@ export function runChecker(input: CheckerInput): CheckerReport {
             const v = voidOf.get(root) ?? { n: 0, sx: 0, sy: 0 };
             const weight = n + fv * v.n;
             const F = pp * pa * weight;
-            const Fd = p.safetyFactor * F;
+            const Fd = sf * F;
             const lx = (sx + fv * v.sx) / weight, ly = (sy + fv * v.sy) / weight;
             layerForce += F;
 
             const held = bodyCap[root] + green * pa * bodyPlateN[root];
             const cap = held / Fd;
             const b = balance(
-                bodyGrounded[root].map((ti) => ({ x: tips[ti].tip.x, y: tips[ti].tip.y, d: tips[ti].tip.contactDiameterMm })),
-                bodyPlates[root], px, lx, ly, Fd, ts, green,
+                bodyGrounded[root].map((ti) => ({
+                    x: tips[ti].tip.x, y: tips[ti].tip.y, d: tips[ti].tip.contactDiameterMm,
+                    limit: tips[ti].limit,
+                })),
+                bodyPlates[root], px, lx, ly, Fd, green,
             );
             const bres = b.margin;
             const neck = neckOf(regs, k, Fd);

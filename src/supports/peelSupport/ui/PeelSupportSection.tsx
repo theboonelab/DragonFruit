@@ -28,8 +28,6 @@ type NumKey = {
 
 /** The six user-facing settings (overview "Settings"); tip sizes are three numbers. */
 const MAIN: Array<{ key: NumKey; label: string; unit: string; hint: string }> = [
-    { key: 'tipHoldAreaMm2', label: 'Support strength', unit: 'mm²', hint: 'Layer area one 0.4 mm tip holds at 240 mm/min lift. Raise when supports hold but are too many; lower when the part breaks off. Set it from the calibration plate.' },
-    { key: 'safetyFactor', label: 'Safety factor', unit: '×', hint: 'Tips must hold this many times the pull. Lower only after calibration, if there are too many supports.' },
     { key: 'maxBridgeSpanMm', label: 'Max bridge span', unit: 'mm', hint: 'Longest stretch of bridge without a tip. Raise when bridges print clean; lower when they sag.' },
     { key: 'maxOverhangMm', label: 'Max overhang', unit: 'mm', hint: 'How far a ledge may stick out without a tip. Raise when ledges print clean; lower when their edges curl or go missing.' },
     { key: 'selfSupportAngleDeg', label: 'Self-supporting angle', unit: '° from level', hint: 'Undersides flatter than this need tips. Raise when shallow slopes fail; lower when slopes are over-supported.' },
@@ -91,7 +89,7 @@ function reportText(outcome: PeelRunOutcome): string {
     if (outcome.mode === 'plan' && s) {
         lines.push(`Peel-aware run: ${s.newTipCount} new tips (${s.manualTipCount} kept from before), ${s.supportCount} supports on the model.`);
         const by = Object.entries(s.tipsBySource).filter(([k, n]) => k !== 'existing' && n > 0).map(([k, n]) => `${k} ${n}`).join(', ');
-        if (by) lines.push(`Tips by pass: ${by}; stepped up to heavy: ${s.upgrades}; spots no column could reach: ${s.placementFailures}.`);
+        if (by) lines.push(`Tips by pass: ${by}; stepped up a style: ${s.upgrades}; spots no column could reach: ${s.placementFailures}.`);
         lines.push(s.thinColumns.length === 0
             ? 'Columns: every new column is thicker than 2× its tip and its height ÷ 25.'
             : `Columns: ${s.thinColumns.length} new columns are thinner than 2× tip or height ÷ 25.`);
@@ -192,13 +190,23 @@ export function PeelSupportSection({ activeModelId, canRun, onBusyChange, onProg
                             <NumberField value={params[f.key]} onCommit={(v) => update({ [f.key]: v } as Partial<PeelSupportParams>)} testId={f.key} />
                         </Row>
                     ))}
-                    <Row label="Tip sizes light / medium / heavy (mm)" hint="Contact diameters; the app's detail / structure / anchor presets by default. Medium is the normal tip; heavy is the step up where there is no room for more tips.">
+                    <Row label="Support strength fine / standard / thick (mm²)" hint="Layer area one tip of each style holds at 240 mm/min lift. Set each from its row of the calibration plate.">
+                        {(['fine', 'standard', 'thick'] as const).map((k) => (
+                            <NumberField
+                                key={k}
+                                value={params.tipHoldAreaMm2[k]}
+                                testId={`strength-${k}`}
+                                onCommit={(v) => update({ tipHoldAreaMm2: { ...params.tipHoldAreaMm2, [k]: v } })}
+                            />
+                        ))}
+                    </Row>
+                    <Row label="Safety factor light / medium / heavy (×)">
                         {(['light', 'medium', 'heavy'] as const).map((k) => (
                             <NumberField
                                 key={k}
-                                value={params.tipContactMm[k]}
-                                testId={`tip-${k}`}
-                                onCommit={(v) => update({ tipContactMm: { ...params.tipContactMm, [k]: v } })}
+                                value={params.safetyFactors[k]}
+                                testId={`safety-${k}`}
+                                onCommit={(v) => update({ safetyFactors: { ...params.safetyFactors, [k]: v } })}
                             />
                         ))}
                     </Row>

@@ -10,7 +10,10 @@ import { checkerSummary, runChecker } from '../../src/supports/peelSupport/check
 
 const wanted = process.argv.slice(2);
 const fixtures = [...buildFixtures(), buildTimingFixture()].filter((f) => wanted.length === 0 || wanted.includes(f.name));
-const params = normalizePeelSupportParams();
+const params = normalizePeelSupportParams({
+    holdLevel: (process.env.PEEL_LEVEL as 'light' | 'medium' | 'heavy' | undefined) ?? undefined,
+    style: (process.env.PEEL_STYLE as 'fine' | 'standard' | 'thick' | undefined) ?? undefined,
+});
 for (const f of fixtures) {
     const t0 = performance.now();
     const stack = rasterizeSoup(f.positions, { pxMm: params.analysisPxMm, layerHeightMm: 0.05 });

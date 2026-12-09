@@ -16,7 +16,10 @@ import {
 } from './layerStack';
 import { bodyAt, buildLayerGraph, regionAtPixel, type LayerGraph, type Region } from './layerGraph';
 import { meshMinima, rasterizeDownFacing, type MeshMinimum, type SurfaceRaster } from './surfaceRaster';
-import { contactArea, coverageRadius, peelPressure, tipCapacity, tipStrength, type PeelSupportParams } from './params';
+import {
+    contactArea, coverageRadius, finerStyle, nearestStyle, peelPressure, safetyFactorOf, styleContactMm, tipCapacity, tipStrength,
+    STYLE_MATCH_TOLERANCE_MM, SUPPORT_STYLES, type PeelSupportParams, type SupportStyle,
+} from './params';
 import {
     addAnchor, emptySums, pixelInertia, stressAt, stressField, tipInertia, tipPeakStress, type AnchorSums, type StressField,
 } from './balance';
@@ -37,7 +40,11 @@ export interface PlanTip {
     layer: number;
     region: number;
     source: PassId;
+    /** The support style it was placed as (existing tips: the style nearest their diameter). */
+    style: SupportStyle;
     entityId?: string;
+    /** `entityId:field` of the contact it is (tipsFromSupportState ids); existing tips: their id. */
+    contactId?: string;
 }
 
 export interface TipRequest {
@@ -45,20 +52,39 @@ export interface TipRequest {
     x: number; y: number; z: number;
     /** Outward surface normal at the contact (points down for an underside). */
     nx: number; ny: number; nz: number;
+    /** The style's built diameter (the placer may predict another for this spot). */
     diameterMm: number;
+    style: SupportStyle;
     source: PassId;
     layer: number;
 }
 
 export interface PlacedResult {
-    x: number; y: number; z: number; diameterMm: number; grounded: boolean; entityId?: string;
+    x: number; y: number; z: number;
+    /** Contact diameter as placed (the planner counts this until a read-back corrects it). */
+    diameterMm: number;
+    grounded: boolean; entityId?: string; contactId?: string;
 }
 
 export interface TipPlacer {
     place(req: TipRequest): PlacedResult | null;
-    /** Step a placed tip's contact up; returns the new diameter, or null when it cannot. */
-    upgrade?(tip: PlanTip, diameterMm: number): number | null;
+    /** Step a placed tip's contact up to `style`; returns the new diameter, or null when it cannot. */
+    upgrade?(tip: PlanTip, style: SupportStyle, diameterMm: number): number | null;
 }
+
+/** A contact as the app built it (read back after the finishing passes). */
+export interface BuiltContact {
+    contactId: string;
+    x: number; y: number; z: number;
+    d: number;
+    grounded: boolean;
+    entityId?: string;
+    /** For a contact the planner does not know yet (a re-placed column): what placed it. */
+    source?: PassId;
+    style?: SupportStyle;
+}
+
+export interface ReadBack { changed: number; dropped: number; added: number }
 
 export interface Unsatisfiable {
     rule: string;
@@ -72,6 +98,9 @@ export interface PeelPlanStats {
     tipsBySource: Record<PassId, number>;
     placementFailures: number;
     upgrades: number;
+    /** Tips whose counted diameter a read-back changed (prediction ≠ built). */
+    readBackCorrections: number;
+    readBackRounds: number;
     rounds: number;
     layers: number;
     timingsMs: Record<string, number>;
@@ -99,7 +128,27 @@ export interface PlanInput {
 export function idealPlacer(): TipPlacer {
     return {
         place: (req) => ({ x: req.x, y: req.y, z: req.z, diameterMm: req.diameterMm, grounded: true }),
-        upgrade: (_tip, d) => d,
+        upgrade: (_tip, _style, d) => d,
+    };
+}
+
+/** A planner kept for read-back rounds: run once, then apply built diameters and re-run the force passes. */
+export interface PeelPlanner {
+    run(): PeelPlanResult;
+    /** Count the built contacts from now on (diameters, culled and re-placed columns). */
+    applyBuilt(contacts: BuiltContact[]): ReadBack;
+    /** Re-run the force passes (≤ maxRounds); returns the number of tips added. */
+    forceRounds(): number;
+    result(): PeelPlanResult;
+}
+
+export function createPeelPlanner(input: PlanInput): PeelPlanner {
+    const pl = new Planner(input);
+    return {
+        run: () => pl.run(),
+        applyBuilt: (c) => pl.applyBuilt(c),
+        forceRounds: () => pl.forceRounds(),
+        result: () => pl.result(),
     };
 }
 
@@ -187,8 +236,12 @@ class Planner {
 
     // Derived numbers.
     W = 0; H = 0; N = 0; px = 0; h = 0;
-    pressure = 0; tipStr = 0; green = 0;
-    dMedium = 0.28; dHeavy = 0.4;
+    pressure = 0; green = 0; sf = 1;
+    /** The run's style and its built contact diameter. */
+    runStyle: SupportStyle = 'standard';
+    dRun = 0.3;
+    /** Style for tips of a feature narrower than the run's tip (set while such a feature is placed). */
+    private styleOverride: SupportStyle | null = null;
     insetOffsets: number[] = [];
     nHeal = 20;
     private holesByRegion = new Map<number, number[]>();
@@ -202,7 +255,7 @@ class Planner {
         if (input.stack) this.stack = input.stack;
         this.stats = {
             tipsBySource: Object.fromEntries(PASS_IDS.map((k) => [k, 0])) as Record<PassId, number>,
-            placementFailures: 0, upgrades: 0, rounds: 0, layers: 0, timingsMs: {},
+            placementFailures: 0, upgrades: 0, readBackCorrections: 0, readBackRounds: 0, rounds: 0, layers: 0, timingsMs: {},
         };
         this.existing = input.existingTips;
         this.layerHeightIn = input.layerHeightMm;
@@ -219,12 +272,12 @@ class Planner {
         this.W = s.width; this.H = s.height; this.N = s.width * s.height;
         this.px = s.pxMm; this.h = s.layerHeightMm;
         this.pressure = peelPressure(p);
-        this.tipStr = tipStrength(p);
         this.green = p.partGreenStrengthNPerMm2;
-        this.dMedium = p.tipContactMm.medium;
-        this.dHeavy = p.tipContactMm.heavy;
+        this.sf = safetyFactorOf(p);
+        this.runStyle = p.style;
+        this.dRun = styleContactMm(p.style);
         this.nHeal = Math.ceil(1.0 / this.h - 1e-9);
-        const rho = (this.dMedium / 2 + 0.1) / this.px;
+        const rho = (this.dRun / 2 + 0.1) / this.px;
         const R = Math.ceil(rho);
         for (let dr = -R; dr <= R; dr++) for (let dc = -R; dc <= R; dc++) {
             if ((dr || dc) && dr * dr + dc * dc <= rho * rho) this.insetOffsets.push(dr, dc);
@@ -241,7 +294,10 @@ class Planner {
         }
         const t2 = performance.now();
         for (const e of this.existing) {
-            this.addTip({ id: e.id, x: e.x, y: e.y, z: e.z, d: e.contactDiameterMm, grounded: e.grounded, source: 'existing' });
+            this.addTip({
+                id: e.id, x: e.x, y: e.y, z: e.z, d: e.contactDiameterMm, grounded: e.grounded, source: 'existing',
+                style: nearestStyle(e.contactDiameterMm), contactId: e.id,
+            });
         }
         this.geometricWalk();
         const t3 = performance.now();
@@ -251,7 +307,80 @@ class Planner {
         this.stats.timingsMs = {
             raster: t1 - t0, graph: t2 - t1, geometric: t3 - t2, force: t4 - t3, total: t4 - t0,
         };
-        return { tips: this.tips, unsatisfiable: this.unsat, stats: this.stats, stack: s };
+        return this.result();
+    }
+
+    result(): PeelPlanResult {
+        return { tips: this.tips, unsatisfiable: this.unsat, stats: this.stats, stack: this.stack };
+    }
+
+    /** Re-run the force passes after a read-back; returns tips added. */
+    forceRounds(): number {
+        const before = this.tips.length;
+        const t0 = performance.now();
+        this.forceWalk();
+        this.stats.timingsMs.force = (this.stats.timingsMs.force ?? 0) + performance.now() - t0;
+        return Math.max(0, this.tips.length - before);
+    }
+
+    /**
+     * Overview §11: count what the app built. Each known contact takes its built
+     * diameter and position; a tip whose contact is gone (culled column) is dropped; a
+     * contact the planner does not know (a re-placed column) is added.
+     */
+    applyBuilt(contacts: BuiltContact[]): ReadBack {
+        this.stats.readBackRounds++;
+        const byId = new Map(contacts.map((c) => [c.contactId, c]));
+        const out: ReadBack = { changed: 0, dropped: 0, added: 0 };
+        const keep: PlanTip[] = [];
+        const seen = new Set<string>();
+        for (const t of this.tips) {
+            const c = t.contactId ? byId.get(t.contactId) : undefined;
+            if (!c) {
+                // Never placed through the placer (ideal tests keep these) or culled.
+                if (!t.contactId) { keep.push(t); continue; }
+                out.dropped++;
+                continue;
+            }
+            seen.add(c.contactId);
+            if (Math.abs(c.d - t.d) > 1e-6) { out.changed++; this.stats.readBackCorrections++; }
+            t.d = c.d;
+            t.grounded = c.grounded;
+            if (c.x !== t.x || c.y !== t.y || c.z !== t.z) {
+                t.x = c.x; t.y = c.y; t.z = c.z;
+                const a = this.attach(t.x, t.y, t.z);
+                t.layer = a?.layer ?? -1;
+                t.region = a?.region ?? -1;
+            }
+            keep.push(t);
+        }
+        this.tips = keep;
+        this.reindex();
+        for (const c of contacts) {
+            if (seen.has(c.contactId)) continue;
+            this.addTip({
+                id: c.contactId, x: c.x, y: c.y, z: c.z, d: c.d, grounded: c.grounded,
+                source: c.source ?? 'existing', style: c.style ?? nearestStyle(c.d), entityId: c.entityId, contactId: c.contactId,
+            }, false);
+            out.added++;
+        }
+        return out;
+    }
+
+    private reindex(): void {
+        this.tipsAtLayer.clear();
+        this.tipGrid.clear();
+        this.tips.forEach((t, i) => {
+            if (t.layer >= 0) {
+                const list = this.tipsAtLayer.get(t.layer) ?? [];
+                list.push(t);
+                this.tipsAtLayer.set(t.layer, list);
+            }
+            const key = this.gridKey(t.x, t.y);
+            const cell = this.tipGrid.get(key) ?? [];
+            cell.push(i);
+            this.tipGrid.set(key, cell);
+        });
     }
 
     // ── Tips ─────────────────────────────────────────────────────────────
@@ -279,11 +408,11 @@ class Planner {
         return `${Math.floor(x)},${Math.floor(y)}`;
     }
 
-    private addTip(t: Omit<PlanTip, 'layer' | 'region'>): PlanTip {
+    private addTip(t: Omit<PlanTip, 'layer' | 'region'>, count = true): PlanTip {
         const a = this.attach(t.x, t.y, t.z);
         const tip: PlanTip = { ...t, layer: a?.layer ?? -1, region: a?.region ?? -1 };
         this.tips.push(tip);
-        this.stats.tipsBySource[tip.source]++;
+        if (count) this.stats.tipsBySource[tip.source]++;
         if (tip.layer >= 0) {
             const list = this.tipsAtLayer.get(tip.layer) ?? [];
             list.push(tip);
@@ -319,11 +448,12 @@ class Planner {
     }
 
     /** Place a tip through the placer; null when refused (the spot is remembered). */
-    private tryPlace(x: number, y: number, z: number, n: [number, number, number], layer: number, source: PassId, d?: number): PlanTip | null {
+    private tryPlace(x: number, y: number, z: number, n: [number, number, number], layer: number, source: PassId, styleIn?: SupportStyle): PlanTip | null {
         if (!this.spotFree(x, y, z)) return null;
+        const style = styleIn ?? this.styleOverride ?? this.runStyle;
         const req: TipRequest = {
             id: `peel-${source}-${this.seq++}`, x, y, z, nx: n[0], ny: n[1], nz: n[2],
-            diameterMm: d ?? this.dMedium, source, layer,
+            diameterMm: styleContactMm(style), style, source, layer,
         };
         const res = this.placer.place(req);
         if (!res) {
@@ -336,7 +466,7 @@ class Planner {
         }
         return this.addTip({
             id: req.id, x: res.x, y: res.y, z: res.z, d: res.diameterMm, grounded: res.grounded,
-            source, entityId: res.entityId,
+            source, style, entityId: res.entityId, contactId: res.contactId,
         });
     }
 
@@ -692,7 +822,8 @@ class Planner {
             }
             if (solid) continue;
             if (this.tips.some((t) => (t.x - m.x) ** 2 + (t.y - m.y) ** 2 + (t.z - m.z) ** 2 <= 0.09)) continue;
-            if (!this.placeMinimum(m, k)) {
+            // A sub-pixel point is narrower than any tip: the next finer style (overview §3).
+            if (!this.placeMinimum(m, k, finerStyle(this.runStyle) ?? this.runStyle)) {
                 this.recordUnsat(`a:min:${m.x},${m.y},${m.z}`, {
                     rule: 'a', layer: k, z: m.z, x: m.x, y: m.y, text: `Layer ${k}: no column can reach a downward point`,
                 });
@@ -700,12 +831,24 @@ class Planner {
         }
     }
 
-    private placeMinimum(m: MeshMinimum, k: number): PlanTip | null {
+    private placeMinimum(m: MeshMinimum, k: number, style?: SupportStyle): PlanTip | null {
         const n: [number, number, number] = m.normal[2] < -0.05 ? m.normal : [0, 0, -1];
-        return this.tryPlace(m.x, m.y, m.z, n, k, 'P2');
+        return this.tryPlace(m.x, m.y, m.z, n, k, 'P2', style);
     }
 
+    /** An island narrower than the run's tip takes the next finer style (overview §3). */
     private passIsland(k: number, patch: Patch): void {
+        const narrow = this.feret(patch.pixels) + this.px < this.dRun - 1e-9;
+        const saved = this.styleOverride;
+        if (narrow) this.styleOverride = finerStyle(this.runStyle) ?? this.runStyle;
+        try {
+            this.passIslandBody(k, patch);
+        } finally {
+            this.styleOverride = saved;
+        }
+    }
+
+    private passIslandBody(k: number, patch: Patch): void {
         const s = this.stack;
         const region = patch.region >= 0 ? this.g.regions[patch.region] : null;
         const pixels = patch.pixels;
@@ -883,7 +1026,7 @@ class Planner {
     }
 
     private islandWide(k: number, pixels: number[], depth: Float32Array): void {
-        const rIn = this.dMedium / 2 + 0.1;
+        const rIn = this.dRun / 2 + 0.1;
         const ring: number[] = [];
         for (let i = 0; i < pixels.length; i++) {
             if (depth[i] >= rIn && depth[i] < rIn + 1.5 * this.px) ring.push(pixels[i]);
@@ -1229,7 +1372,7 @@ class Planner {
             }
         }
         const area = n * px2;
-        return { F: this.p.safetyFactor * this.pressure * area, x: w > 0 ? sx / w : 0, y: w > 0 ? sy / w : 0, area };
+        return { F: this.sf * this.pressure * area, x: w > 0 ? sx / w : 0, y: w > 0 ? sy / w : 0, area };
     }
 
     private plateRegions(k: number, body: number): number[] {
@@ -1258,11 +1401,11 @@ class Planner {
     private maxU(f: StressField, tips: PlanTip[], plates: number[], extra?: { x: number; y: number; d: number }): { u: number; tip: number } {
         let u = 0, worst = -1;
         tips.forEach((t, i) => {
-            const v = tipPeakStress(f, t.x, t.y, t.d) / this.tipStr;
+            const v = tipPeakStress(f, t.x, t.y, t.d) / tipStrength(this.p, t.d);
             if (v > u) { u = v; worst = i; }
         });
         if (extra) {
-            const v = tipPeakStress(f, extra.x, extra.y, extra.d) / this.tipStr;
+            const v = tipPeakStress(f, extra.x, extra.y, extra.d) / tipStrength(this.p, extra.d);
             if (v > u) { u = v; worst = tips.length; }
         }
         for (const id of plates) {
@@ -1292,7 +1435,7 @@ class Planner {
             if (this.upgradeOne(tips, ld, null)) continue;
             this.recordUnsat(`e:${body}`, {
                 rule: 'e', layer: k, z, x: ld.x, y: ld.y, shortfallN: short,
-                text: `Layer ${k} (z ${z.toFixed(2)} mm): the tips cannot hold the pull — short by ${short.toFixed(2)} N; reorient the part`,
+                text: `Layer ${k} (z ${z.toFixed(2)} mm): the tips cannot hold the pull — short by ${short < 0.1 ? short.toFixed(3) : short.toFixed(2)} N; reorient the part`,
             });
             break;
         }
@@ -1330,7 +1473,7 @@ class Planner {
             if (this.upgradeOne(this.bodyTips(k, body).filter((t) => t.layer > neck.cut && neck.anc.has(t.region)), ld, null)) continue;
             this.recordUnsat(`g:${body}`, {
                 rule: 'g', layer: k, z, x: ld.x, y: ld.y, shortfallN: neck.short,
-                text: `Layer ${k} (z ${z.toFixed(2)} mm): a thin neck at layer ${neck.cut} cannot carry the pull — short by ${neck.short.toFixed(2)} N; reorient the part`,
+                text: `Layer ${k} (z ${z.toFixed(2)} mm): a thin neck at layer ${neck.cut} cannot carry the pull — short by ${neck.short < 0.1 ? neck.short.toFixed(3) : neck.short.toFixed(2)} N; reorient the part`,
             });
             break;
         }
@@ -1443,13 +1586,13 @@ class Planner {
             return ((ca.x - ld.x) ** 2 + (ca.y - ld.y) ** 2) - ((cb.x - ld.x) ** 2 + (cb.y - ld.y) ** 2) || a - b;
         }).slice(0, 100);
         const shortlist = [...new Set([...byProj, ...byLoad])].sort((a, b) => a - b);
-        const a = contactArea(this.dMedium);
+        const a = contactArea(this.dRun);
         const scored = shortlist.map((ci) => {
             const c = this.candidates[ci];
             const s2: AnchorSums = { ...sums };
             addAnchor(s2, a, c.x, c.y, tipInertia(a));
             const f = stressField(s2, ld.F, ld.x, ld.y)!;
-            return { ci, u: this.maxU(f, tips, plates, { x: c.x, y: c.y, d: this.dMedium }).u };
+            return { ci, u: this.maxU(f, tips, plates, { x: c.x, y: c.y, d: this.dRun }).u };
         });
         scored.sort((p, q) => p.u - q.u || p.ci - q.ci);
         for (const e of scored) {
@@ -1459,19 +1602,27 @@ class Planner {
         return false;
     }
 
-    /** Step a tip up (medium → heavy): the given one, else the auto tip nearest the load. */
+    /** The next style up whose built tip is larger than `d` (fine → standard → thick), or null. */
+    private nextStyleUp(d: number): SupportStyle | null {
+        for (const s of SUPPORT_STYLES) if (styleContactMm(s) > d + STYLE_MATCH_TOLERANCE_MM) return s;
+        return null;
+    }
+
+    /** Step a tip up one style: the given one, else the auto tip nearest the load. Nothing above thick. */
     private upgradeOne(tips: PlanTip[], ld: { x: number; y: number }, prefer: PlanTip | null): boolean {
         if (!this.placer.upgrade) return false;
-        const open = tips.filter((t) => t.source !== 'existing' && t.d < this.dHeavy - 1e-9 && !this.noUpgrade.has(t));
+        const open = tips.filter((t) => t.source !== 'existing' && this.nextStyleUp(t.d) !== null && !this.noUpgrade.has(t));
         if (open.length === 0) return false;
         const target = prefer && open.includes(prefer) ? prefer
             : open.reduce((b, t) => ((t.x - ld.x) ** 2 + (t.y - ld.y) ** 2 < (b.x - ld.x) ** 2 + (b.y - ld.y) ** 2 ? t : b));
-        const d = this.placer.upgrade(target, this.dHeavy);
+        const style = this.nextStyleUp(target.d)!;
+        const d = this.placer.upgrade(target, style, styleContactMm(style));
         if (d === null || d <= target.d) {
             this.noUpgrade.add(target);
             return this.upgradeOne(tips, ld, null);
         }
         target.d = d;
+        target.style = style;
         this.stats.upgrades++;
         return true;
     }

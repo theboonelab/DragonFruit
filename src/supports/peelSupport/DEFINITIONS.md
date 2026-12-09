@@ -13,10 +13,28 @@ Units: mm, mm², N, N/mm², degrees. World Z up, plate at Z = 0.
 ## Parameters
 
 `params.ts`: `PeelSupportParams`, `normalizePeelSupportParams`, `peelPressure(p)`
-(= `p_ref × clamp(lift / ref_lift, 0.5, 2)`), `tipStrength(p)` (= `p_ref ×
-tip_hold_area / (π·0.2²)`), `tipCapacity(p, d)` (= tipStrength × π(d/2)²),
-`coverageRadius(p, dz)` (piecewise linear through the `coverageCurve` pairs (r, dz),
-flat past the last pair). `partGreenStrengthNPerMm2` = green strength (N/mm²).
+(= `p_ref × clamp(lift / ref_lift, 0.5, 2)`), `coverageRadius(p, dz)` (piecewise
+linear through the `coverageCurve` pairs (r, dz), flat past the last pair).
+`partGreenStrengthNPerMm2` = green strength (N/mm²). `safety_factor` =
+`safetyFactors[holdLevel]` (light / medium / heavy).
+
+Support styles (`STYLE_SPECS`): fine / standard / thick = the app's factory sizing
+bands detail / structure / anchor; built contact d_style = 0.24 / 0.30 / 0.42 mm
+(measured: the app builds every contact ≥ 0.3 × its shaft). Tip capacity of a tip of
+built contact d: `cap(d) = p_ref × hold_area(d)`; `hold_area(d)` = `tipHoldAreaMm2[s]`
+when |d − d_s| ≤ 0.02 mm for a style s, else `tipHoldAreaMm2[n] × (d / d_n)²` with n
+the style whose d_n is nearest d (ties → the smaller style). `tip_strength(d) =
+cap(d) / (π(d/2)²)`. The planner (`params.ts` `tipCapacity`, `tipStrength`) and the
+checker (`checkerTipCapacity`, `checkerTipStrength`, its own code) compute these
+separately.
+
+Planner sizes: a new tip takes the run's style; a sub-pixel mesh minimum, or an
+island whose first-layer region spans less than d_style (feret of its pixel centres +
+one pixel), takes the next finer style (none finer than fine). Step-up (P5–P7 out of
+candidates): one style up, to the first style whose d_s > d + 0.02; nothing above
+thick. After the finishing passes the planner reads back every contact's built
+diameter (and drops culled / adds re-placed columns) and reruns the force passes on
+them, within `maxRounds`.
 
 ## Inputs
 
@@ -121,16 +139,16 @@ ledge growing off older material is measured from that material).
   F_design = safety_factor × F; load point = centroid of B's layer-k solid pixels
   and sealed-hole pixels, hole pixels weighted by suction_void_factor.
 - **Anchors of B at layer k**: grounded tips attached to B at layers ≤ k
-  (a = π(d/2)², j = a²/(4π), at the tip XY, limit tipStrength) and, when
+  (a = π(d/2)², j = a²/(4π), at the tip XY, limit tip_strength(d)) and, when
   `onPlate`, every pixel of B's plate regions (a = px², j = a²/12, at the pixel
   centre, limit green strength).
-- **(e) Capacity margin** = (Σ tipCapacity over B's grounded tips + green ×
+- **(e) Capacity margin** = (Σ cap(d) over B's grounded tips + green ×
   plate-region area of B) / F_design; violation when < 1. No anchors → 0.
 - **(f) Balance margin** = 1 / max u_i, per overview §3 P6 exactly: A = Σa,
   centroid (X̄, Ȳ), x_i, y_i, I_xx = Σ(a·y² + j), I_yy = Σ(a·x² + j), I_xy = Σ a·x·y,
   D = I_xx·I_yy − I_xy², e = load point − centroid, β = F(e_x·I_xx − e_y·I_xy)/D,
   γ = F(e_y·I_yy − e_x·I_xy)/D with F = F_design, σ_i = F/A + β·x_i + γ·y_i; tips:
-  σ_peak = σ_i + (d/2)·√(β² + γ²), u = σ_peak / tipStrength; pixels: u = σ_i /
+  σ_peak = σ_i + (d/2)·√(β² + γ²), u = σ_peak / tip_strength(d); pixels: u = σ_i /
   green. Only u > 0 counts (compression never limits); no positive u → margin ∞.
   Violation when < 1. No anchors → 0.
 - **(g) Neck margin**: Anc = regions of B in layers < k reachable from B's layer-k

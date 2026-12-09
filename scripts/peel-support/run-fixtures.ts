@@ -2,13 +2,15 @@
  * Peel-support fixtures, headless: write the fixture STLs, run the stock planner and the
  * peel-aware planner on each, score both with the checker, print the baseline table.
  *
- *   node --import tsx --import ./scripts/test-unit/register.mjs scripts/peel-support/run-fixtures.ts [--write] [--stock] [--peel] [--repeat] [--timing] [fixture...]
+ *   node --import tsx --import ./scripts/test-unit/register.mjs scripts/peel-support/run-fixtures.ts [--write] [--stock] [--peel] [--repeat] [--timing]
+ *       [--level=light,medium,heavy] [--style=fine,standard,thick] [--matrix] [--out=name] [fixture...]
  *
  * --write   (re)write scripts/peel-support/fixtures/*.stl
  * --stock / --peel   run only that planner (default both)
  * --repeat  run the peel-aware planner twice and compare the supports (determinism)
  * --timing  add the 50 mm sphere
- * Results also go to scripts/peel-support/out/results.json.
+ * --level / --style  hold levels and support styles to run (default heavy / standard); --matrix = all 3 × 3
+ * Results also go to scripts/peel-support/out/<out or results>.json.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -28,7 +30,9 @@ import { DEFAULT_DETECT_OPTIONS, installInProcessWorkers } from '../bench-island
 import { detectVoxelIslands } from '../../src/volumeAnalysis/Islands/detect';
 import type { DetectedIsland } from '../../src/volumeAnalysis/Islands/types';
 import { buildFixtures, buildTimingFixture, soupToStl, type Fixture } from '../../src/supports/peelSupport/fixtures';
-import { normalizePeelSupportParams } from '../../src/supports/peelSupport/params';
+import {
+    HOLD_LEVELS, normalizePeelSupportParams, SUPPORT_STYLES, type HoldLevel, type SupportStyle,
+} from '../../src/supports/peelSupport/params';
 import { rasterizeSoup } from '../../src/supports/peelSupport/layerStack';
 import { tipsFromSupportState } from '../../src/supports/peelSupport/tips';
 import { checkerTips, computePeelSupportPlan } from '../../src/supports/peelSupport/peelPlan';
@@ -43,6 +47,16 @@ const names = args.filter((a) => !a.startsWith('--'));
 const runStock = flag('--stock') || !flag('--peel');
 const runPeel = flag('--peel') || !flag('--stock');
 const LAYER_MM = 0.05;
+const listArg = <T extends string>(name: string, all: readonly T[], dflt: T[]): T[] => {
+    if (flag('--matrix')) return [...all];
+    const a = args.find((x) => x.startsWith(`--${name}=`));
+    if (!a) return dflt;
+    const v = a.slice(name.length + 3).split(',').filter((x): x is T => (all as readonly string[]).includes(x));
+    return v.length > 0 ? v : dflt;
+};
+const levels = listArg<HoldLevel>('level', HOLD_LEVELS, ['heavy']);
+const styles = listArg<SupportStyle>('style', SUPPORT_STYLES, ['standard']);
+const outName = args.find((x) => x.startsWith('--out='))?.slice(6) ?? 'results';
 
 const fixtures: Fixture[] = [...buildFixtures(), ...(flag('--timing') ? [buildTimingFixture()] : [])]
     .filter((f) => names.length === 0 || names.includes(f.name));
@@ -59,6 +73,15 @@ if (flag('--write')) {
 interface Row {
     fixture: string;
     planner: 'stock' | 'peel';
+    level?: HoldLevel;
+    style?: SupportStyle;
+    /** Violations with no planner `unsatisfiable` record of the same rule inside their layer span. */
+    unexplained?: number;
+    thickenedColumns?: number;
+    tipsLargerThanStyle?: number;
+    thinColumns?: number;
+    readBackCorrections?: number;
+    maxCountedVsBuiltMm?: number;
     supports: number;
     tips: number;
     violations: Record<string, number>;
@@ -152,12 +175,12 @@ async function stockRun(f: Fixture): Promise<Row> {
     }
 }
 
-function peelOnce(f: Fixture) {
+function peelOnce(f: Fixture, holdLevel: HoldLevel, style: SupportStyle) {
     const { mesh, dispose } = setup(f);
     try {
         const t0 = performance.now();
         const res = computePeelSupportPlan({
-            modelId: f.name, mesh, baseState: getSnapshot(), params: normalizePeelSupportParams(), layerHeightMm: LAYER_MM,
+            modelId: f.name, mesh, baseState: getSnapshot(), params: normalizePeelSupportParams({ holdLevel, style }), layerHeightMm: LAYER_MM,
         });
         return { res, ms: performance.now() - t0 };
     } finally {
@@ -179,19 +202,34 @@ for (const f of fixtures) {
         rows.push(row);
         console.log(`--- ${f.name} stock: ${row.supports} supports, ${row.tips} tips, ${row.ms.toFixed(0)} ms\n${String(row.detail).replace(/^/gm, '    ')}`);
     }
-    if (runPeel) {
-        const { res, ms } = peelOnce(f);
+    if (runPeel) for (const level of levels) for (const style of styles) {
+        const { res, ms } = peelOnce(f, level, style);
         const row = rowFrom(f.name, 'peel', res.report, res.summary.supportCount, ms);
-        row.detail = { summary: res.summary, text: checkerSummary(res.report) };
+        const s = res.summary;
+        Object.assign(row, {
+            level, style,
+            unexplained: res.report.violations.filter((v) => !s.unsatisfiable.some((u) => u.rule === v.rule && u.layer >= v.layerFrom && u.layer <= v.layerTo)).length,
+            thickenedColumns: s.thickenedColumns,
+            tipsLargerThanStyle: s.tipsLargerThanStyle,
+            thinColumns: s.thinColumns.length,
+            readBackCorrections: s.readBackCorrections,
+            maxCountedVsBuiltMm: s.maxCountedVsBuiltMm,
+        });
+        row.detail = {
+            summary: s, text: checkerSummary(res.report),
+            unsatisfiable: s.unsatisfiable.map((u) => ({ rule: u.rule, layer: u.layer, text: u.text })),
+            violations: res.report.violations.map((v) => ({ rule: v.rule, layerFrom: v.layerFrom, layerTo: v.layerTo, text: v.text })),
+            tipDiameters: Object.fromEntries([...res.tips.reduce((m, t) => m.set(`${t.style}:${t.d.toFixed(3)}`, (m.get(`${t.style}:${t.d.toFixed(3)}`) ?? 0) + 1), new Map<string, number>())].sort()),
+        };
         if (flag('--repeat')) {
-            const again = peelOnce(f);
+            const again = peelOnce(f, level, style);
             row.deterministic = signature(res.plan.support, f.name) === signature(again.res.plan.support, f.name);
         }
         rows.push(row);
-        const s = res.summary;
-        console.log(`--- ${f.name} peel: ${row.supports} supports, ${row.tips} tips, ${ms.toFixed(0)} ms, sources ${JSON.stringify(s.tipsBySource)}, ` +
+        console.log(`--- ${f.name} peel ${level}/${style}: ${row.supports} supports, ${row.tips} tips, ${ms.toFixed(0)} ms, sources ${JSON.stringify(s.tipsBySource)}, ` +
             `failed placements ${s.placementFailures}, upgrades ${s.upgrades}, culled ${s.culled} (re-placed ${s.replaced}), ` +
-            `thin columns ${s.thinColumns.length}${s.thinColumns.length ? ` e.g. ${JSON.stringify(s.thinColumns[0])}` : ''}` +
+            `thickened ${s.thickenedColumns}, larger than style ${s.tipsLargerThanStyle}, read-back ${s.readBackRounds} rounds / ${s.readBackCorrections} corrections, ` +
+            `max counted-vs-built ${s.maxCountedVsBuiltMm.toFixed(3)} mm, thin columns left ${s.thinColumns.length}` +
             (row.deterministic === undefined ? '' : `, deterministic ${row.deterministic}`));
         console.log(checkerSummary(res.report).replace(/^/gm, '    '));
         for (const v of res.report.violations.slice(0, 5)) console.log(`    - (${v.rule}) ${v.text}`);
@@ -199,14 +237,18 @@ for (const f of fixtures) {
 }
 
 const fmt = (m: number | null) => (m === null ? '—' : m.toFixed(2));
-const viol = (r: Row) => Object.entries(r.violations).filter(([, n]) => n > 0).map(([k, n]) => `${k}:${n}`).join(' ') || '0';
-console.log('\n| fixture | planner | supports | tips | violations | unsatisfiable | min capacity margin | min balance margin | min neck margin | suction cups | time ms |');
-console.log('|---|---|---|---|---|---|---|---|---|---|---|');
+const lowest = (r: Row) => {
+    const v = [r.minCapacityMargin, r.minBalanceMargin, r.minNeckMargin].filter((x): x is number => x !== null);
+    return v.length ? Math.min(...v) : null;
+};
+const viol = (r: Row) => Object.entries(r.violations).filter(([, n]) => n > 0).map(([k, n]) => `${k}:${n}`).join(' ') || 'none';
+console.log('\n| fixture | planner | level | style | tips | supports | violations | of them not reported unsatisfiable | lowest margin | cannot be made safe | thickened columns | tips larger than style | time ms |');
+console.log('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
 for (const r of rows) {
-    console.log(`| ${r.fixture} | ${r.planner} | ${r.supports} | ${r.tips} | ${viol(r)} | ${r.unsatisfiable} | ${fmt(r.minCapacityMargin)} | ${fmt(r.minBalanceMargin)} | ${fmt(r.minNeckMargin)} | ${r.suctionCups} | ${r.ms.toFixed(0)} |`);
+    console.log(`| ${r.fixture} | ${r.planner} | ${r.level ?? '—'} | ${r.style ?? '—'} | ${r.tips} | ${r.supports} | ${viol(r)} | ${r.unexplained ?? '—'} | ${fmt(lowest(r))} | ${r.unsatisfiable} | ${r.thickenedColumns ?? '—'} | ${r.tipsLargerThanStyle ?? '—'} | ${r.ms.toFixed(0)} |`);
 }
 mkdirSync(join(HERE, 'out'), { recursive: true });
-writeFileSync(join(HERE, 'out', 'results.json'), JSON.stringify(rows.map(({ detail, ...r }) => ({ ...r, detail })), null, 2));
+writeFileSync(join(HERE, 'out', `${outName}.json`), JSON.stringify(rows.map(({ detail, ...r }) => ({ ...r, detail })), null, 2));
 }
 
 main().then(() => process.exit(0), (e) => { console.error(e); process.exit(1); });

@@ -1,23 +1,64 @@
 /**
- * Peel-aware auto-support parameters (dragonfruit-patch SUPPORT-OVERVIEW.md §5).
+ * Peel-aware auto-support parameters (dragonfruit-patch SUPPORT-OVERVIEW.md §1, §5, §11).
  *
- * Units: mm, mm², N, N/mm², degrees, mm/min. The six user-facing settings are
- * the first block; everything else is the advanced group.
+ * Units: mm, mm², N, N/mm², degrees, mm/min. The user-facing settings are the first
+ * block; everything else is the advanced group.
+ *
+ * Hold level = which safety factor a run uses (it enters the design pull only).
+ * Support style = the size new tips and their columns take; each style is one of the
+ * app's factory sizing bands, and its built contact diameter is what the app really
+ * builds for that band (measured, README §7: the app keeps a contact ≥ 0.3 × its shaft).
  */
 
+export type HoldLevel = 'light' | 'medium' | 'heavy';
+export type SupportStyle = 'fine' | 'standard' | 'thick';
+
+export const HOLD_LEVELS: readonly HoldLevel[] = ['light', 'medium', 'heavy'];
+/** Smallest first: also the step-up order (fine → standard → thick; nothing above thick). */
+export const SUPPORT_STYLES: readonly SupportStyle[] = ['fine', 'standard', 'thick'];
+
+export interface StyleSpec {
+    /** The app's factory sizing band this style uses for tip and column. */
+    band: 'detail' | 'structure' | 'anchor';
+    /** Requested shaft and tip (the band's numbers). */
+    shaftMm: number;
+    tipMm: number;
+    /** Contact diameter the app builds for the band on a column at band size (measured). */
+    builtContactMm: number;
+}
+
+export const STYLE_SPECS: Readonly<Record<SupportStyle, StyleSpec>> = {
+    fine: { band: 'detail', shaftMm: 0.8, tipMm: 0.22, builtContactMm: 0.24 },
+    standard: { band: 'structure', shaftMm: 1.0, tipMm: 0.28, builtContactMm: 0.30 },
+    thick: { band: 'anchor', shaftMm: 1.4, tipMm: 0.4, builtContactMm: 0.42 },
+};
+
+/** A built diameter within this of a style's built diameter counts as that style (overview §1). */
+export const STYLE_MATCH_TOLERANCE_MM = 0.02;
+/** Overview §5: 10 mm² of layer per 0.4 mm tip at 4 mm/s lift; other sizes scale by contact area. */
+export const REFERENCE_TIP_MM = 0.4;
+export const REFERENCE_HOLD_AREA_MM2 = 10;
+
+/** Default support strength of a style: `10 mm² × (d_style / 0.4)²` (3.6 / 5.625 / 11.025). */
+export function defaultTipHoldArea(style: SupportStyle): number {
+    const r = STYLE_SPECS[style].builtContactMm / REFERENCE_TIP_MM;
+    return Number((REFERENCE_HOLD_AREA_MM2 * r * r).toFixed(4));
+}
+
 export interface PeelSupportParams {
-    // ── User-facing (overview "Settings" table) ──────────────────────────
-    /** Layer area (mm²) one 0.4 mm tip holds at the reference lift speed ("support strength"). */
-    tipHoldAreaMm2: number;
-    safetyFactor: number;
+    // ── User-facing ──────────────────────────────────────────────────────
+    holdLevel: HoldLevel;
+    style: SupportStyle;
+    /** Layer area (mm²) one tip of each style holds at the reference lift speed ("support strength"). */
+    tipHoldAreaMm2: Record<SupportStyle, number>;
     maxBridgeSpanMm: number;
     maxOverhangMm: number;
     /** Self-supporting angle, measured from level (horizontal). */
     selfSupportAngleDeg: number;
-    /** Tip contact diameters for light / medium / heavy (= the app's detail / structure / anchor bands). */
-    tipContactMm: { light: number; medium: number; heavy: number };
 
     // ── Advanced ───────────────────────────────────────────────────────────
+    /** Safety factor of each hold level. */
+    safetyFactors: Record<HoldLevel, number>;
     peelPressureRefNPerMm2: number;
     /** Lift speed the reference numbers hold at (4 mm/s). */
     referenceLiftSpeedMmMin: number;
@@ -42,15 +83,22 @@ export interface PeelSupportParams {
 }
 
 export const DEFAULT_LIFT_SPEED_MM_MIN = 240;
+export const DEFAULT_HOLD_LEVEL: HoldLevel = 'heavy';
+export const DEFAULT_SUPPORT_STYLE: SupportStyle = 'standard';
 
 export function createDefaultPeelSupportParams(): PeelSupportParams {
     return {
-        tipHoldAreaMm2: 10,
-        safetyFactor: 1.5,
+        holdLevel: DEFAULT_HOLD_LEVEL,
+        style: DEFAULT_SUPPORT_STYLE,
+        tipHoldAreaMm2: {
+            fine: defaultTipHoldArea('fine'),
+            standard: defaultTipHoldArea('standard'),
+            thick: defaultTipHoldArea('thick'),
+        },
         maxBridgeSpanMm: 4,
         maxOverhangMm: 2,
         selfSupportAngleDeg: 30,
-        tipContactMm: { light: 0.22, medium: 0.28, heavy: 0.4 },
+        safetyFactors: { light: 1.2, medium: 1.5, heavy: 2.5 },
         peelPressureRefNPerMm2: 0.03,
         referenceLiftSpeedMmMin: 240,
         liftSpeedMmMin: DEFAULT_LIFT_SPEED_MM_MIN,
@@ -72,7 +120,7 @@ export function createDefaultPeelSupportParams(): PeelSupportParams {
 
 /** Bounds for the user-facing numbers; anything outside is clamped. */
 export const PEEL_SUPPORT_CONSTRAINTS = {
-    tipHoldAreaMm2: { min: 1, max: 100 },
+    tipHoldAreaMm2: { min: 0.5, max: 100 },
     safetyFactor: { min: 1, max: 5 },
     maxBridgeSpanMm: { min: 1, max: 20 },
     maxOverhangMm: { min: 0.5, max: 10 },
@@ -103,23 +151,33 @@ function clampNum(value: unknown, fallback: number, min: number, max: number): n
     return Math.min(max, Math.max(min, n));
 }
 
+function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+    return typeof value === 'string' && (allowed as readonly string[]).includes(value) ? value as T : fallback;
+}
+
 /** Merge a partial block over the defaults and clamp every number (user-facing and advanced). */
 export function normalizePeelSupportParams(input?: Partial<PeelSupportParams> | null): PeelSupportParams {
     const d = createDefaultPeelSupportParams();
     const p: PeelSupportParams = { ...d, ...(input ?? {}) };
     const c = PEEL_SUPPORT_CONSTRAINTS;
-    p.tipHoldAreaMm2 = clampNum(p.tipHoldAreaMm2, d.tipHoldAreaMm2, c.tipHoldAreaMm2.min, c.tipHoldAreaMm2.max);
-    p.safetyFactor = clampNum(p.safetyFactor, d.safetyFactor, c.safetyFactor.min, c.safetyFactor.max);
+    p.holdLevel = pick(p.holdLevel, HOLD_LEVELS, d.holdLevel);
+    p.style = pick(p.style, SUPPORT_STYLES, d.style);
+    const hold = { ...d.tipHoldAreaMm2, ...(input?.tipHoldAreaMm2 ?? {}) };
+    p.tipHoldAreaMm2 = {
+        fine: clampNum(hold.fine, d.tipHoldAreaMm2.fine, c.tipHoldAreaMm2.min, c.tipHoldAreaMm2.max),
+        standard: clampNum(hold.standard, d.tipHoldAreaMm2.standard, c.tipHoldAreaMm2.min, c.tipHoldAreaMm2.max),
+        thick: clampNum(hold.thick, d.tipHoldAreaMm2.thick, c.tipHoldAreaMm2.min, c.tipHoldAreaMm2.max),
+    };
+    const sf = { ...d.safetyFactors, ...(input?.safetyFactors ?? {}) };
+    p.safetyFactors = {
+        light: clampNum(sf.light, d.safetyFactors.light, c.safetyFactor.min, c.safetyFactor.max),
+        medium: clampNum(sf.medium, d.safetyFactors.medium, c.safetyFactor.min, c.safetyFactor.max),
+        heavy: clampNum(sf.heavy, d.safetyFactors.heavy, c.safetyFactor.min, c.safetyFactor.max),
+    };
     p.maxBridgeSpanMm = clampNum(p.maxBridgeSpanMm, d.maxBridgeSpanMm, c.maxBridgeSpanMm.min, c.maxBridgeSpanMm.max);
     p.maxOverhangMm = clampNum(p.maxOverhangMm, d.maxOverhangMm, c.maxOverhangMm.min, c.maxOverhangMm.max);
     p.selfSupportAngleDeg = clampNum(p.selfSupportAngleDeg, d.selfSupportAngleDeg, c.selfSupportAngleDeg.min, c.selfSupportAngleDeg.max);
     p.liftSpeedMmMin = clampNum(p.liftSpeedMmMin, d.liftSpeedMmMin, c.liftSpeedMmMin.min, c.liftSpeedMmMin.max);
-    const tips = { ...d.tipContactMm, ...(input?.tipContactMm ?? {}) };
-    p.tipContactMm = {
-        light: clampNum(tips.light, d.tipContactMm.light, 0.1, 2),
-        medium: clampNum(tips.medium, d.tipContactMm.medium, 0.1, 2),
-        heavy: clampNum(tips.heavy, d.tipContactMm.heavy, 0.1, 2),
-    };
     for (const key of Object.keys(PEEL_SUPPORT_ADVANCED_CONSTRAINTS) as Array<keyof typeof PEEL_SUPPORT_ADVANCED_CONSTRAINTS>) {
         const b = PEEL_SUPPORT_ADVANCED_CONSTRAINTS[key];
         p[key] = clampNum(p[key], d[key], b.min, b.max);
@@ -132,7 +190,14 @@ export function normalizePeelSupportParams(input?: Partial<PeelSupportParams> | 
     p.coverageCurve = curve.length > 0
         ? curve.map((pt) => [pt[0], pt[1]] as [number, number]).sort((a, b) => a[1] - b[1])
         : d.coverageCurve;
+    // Keys from older builds (v1 settings) are not carried.
+    for (const key of Object.keys(p)) if (!(key in d)) delete (p as unknown as Record<string, unknown>)[key];
     return p;
+}
+
+/** The safety factor of the run's hold level. */
+export function safetyFactorOf(p: PeelSupportParams): number {
+    return p.safetyFactors[p.holdLevel];
 }
 
 /** Peel pressure at the run's lift speed (N/mm²): ref × clamp(lift / ref lift, 0.5, 2). */
@@ -141,18 +206,62 @@ export function peelPressure(p: PeelSupportParams): number {
     return p.peelPressureRefNPerMm2 * Math.min(2, Math.max(0.5, ratio));
 }
 
-/** Tip strength (N/mm² of contact): fixed at the reference speed (2.39 at defaults). */
-export function tipStrength(p: PeelSupportParams): number {
-    return (p.peelPressureRefNPerMm2 * p.tipHoldAreaMm2) / (Math.PI * 0.2 * 0.2);
-}
-
 export function contactArea(diameterMm: number): number {
     return Math.PI * (diameterMm / 2) * (diameterMm / 2);
 }
 
-/** Holding capacity (N) of one tip of the given contact diameter. */
-export function tipCapacity(p: PeelSupportParams, diameterMm: number): number {
-    return tipStrength(p) * contactArea(diameterMm);
+/** Built contact diameter of a style. */
+export function styleContactMm(style: SupportStyle): number {
+    return STYLE_SPECS[style].builtContactMm;
+}
+
+/** The style whose built diameter is nearest `d` (ties → the smaller style). */
+export function nearestStyle(d: number): SupportStyle {
+    let best: SupportStyle = SUPPORT_STYLES[0];
+    for (const s of SUPPORT_STYLES) {
+        if (Math.abs(d - styleContactMm(s)) < Math.abs(d - styleContactMm(best)) - 1e-12) best = s;
+    }
+    return best;
+}
+
+/** The style `d` counts as (within 0.02 mm of its built diameter), or null. */
+export function matchedStyle(d: number): SupportStyle | null {
+    for (const s of SUPPORT_STYLES) {
+        if (Math.abs(d - styleContactMm(s)) <= STYLE_MATCH_TOLERANCE_MM + 1e-9) return s;
+    }
+    return null;
+}
+
+export function finerStyle(s: SupportStyle): SupportStyle | null {
+    const i = SUPPORT_STYLES.indexOf(s);
+    return i > 0 ? SUPPORT_STYLES[i - 1] : null;
+}
+
+export function coarserStyle(s: SupportStyle): SupportStyle | null {
+    const i = SUPPORT_STYLES.indexOf(s);
+    return i >= 0 && i < SUPPORT_STYLES.length - 1 ? SUPPORT_STYLES[i + 1] : null;
+}
+
+/**
+ * Overview §1 `hold_area(d)` (mm²): a built diameter within 0.02 mm of a style's →
+ * that style's support strength; any other → the nearest style's, scaled by contact area.
+ */
+export function holdArea(p: PeelSupportParams, d: number): number {
+    const m = matchedStyle(d);
+    if (m) return p.tipHoldAreaMm2[m];
+    const s = nearestStyle(d);
+    const r = d / styleContactMm(s);
+    return p.tipHoldAreaMm2[s] * r * r;
+}
+
+/** Holding capacity (N) of one tip of built contact diameter `d`: peel_pressure_ref × hold_area(d). */
+export function tipCapacity(p: PeelSupportParams, d: number): number {
+    return p.peelPressureRefNPerMm2 * holdArea(p, d);
+}
+
+/** Tip strength (N/mm² of contact) of a tip of diameter `d`: cap(d) / contact_area(d) (2.39 at defaults). */
+export function tipStrength(p: PeelSupportParams, d: number): number {
+    return tipCapacity(p, d) / contactArea(d);
 }
 
 /** Coverage radius (mm) of a tip `dz` mm below the point: piecewise linear, flat past the last pair. */

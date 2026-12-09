@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildFixtures, buildTimingFixture, lathe, prismXZ } from '../../fixtures';
 import { layerOfZ, rasterizeSoup, type LayerStack } from '../../layerStack';
-import { normalizePeelSupportParams, peelPressure, tipStrength } from '../../params';
+import { normalizePeelSupportParams, peelPressure, tipStrength, type PeelSupportParams } from '../../params';
 import { balance } from '../balance';
 import { checkerSummary, reportToJson, runChecker, type CheckerReport, type CheckerRule, type CheckerTip } from '../checker';
 
@@ -14,8 +14,8 @@ const stackOf = (name: string) => {
     if (!stacks.has(name)) stacks.set(name, raster(fx.get(name)!.positions));
     return stacks.get(name)!;
 };
-const check = (name: string, tips: CheckerTip[]) =>
-    runChecker({ positions: fx.get(name)!.positions, stack: stackOf(name), tips, params });
+const check = (name: string, tips: CheckerTip[], p: PeelSupportParams = params) =>
+    runChecker({ positions: fx.get(name)!.positions, stack: stackOf(name), tips, params: p });
 let nextId = 0;
 const tip = (x: number, y: number, z: number, d = 0.4, grounded = true): CheckerTip =>
     ({ id: `t${nextId++}`, x, y, z, contactDiameterMm: d, grounded });
@@ -124,9 +124,9 @@ test('cap on stem: the stem is a weak neck', () => {
 });
 
 test('balance: one tip with an offset load, and two equal tips under a centred load', () => {
-    const ts = tipStrength(params), green = params.partGreenStrengthNPerMm2;
+    const ts = tipStrength(params, 0.4), green = params.partGreenStrengthNPerMm2;
     const F = 1.0;
-    const one = balance([{ x: 0, y: 0, d: 0.4 }], [], 0.1, 2, 0, F, ts, green);
+    const one = balance([{ x: 0, y: 0, d: 0.4, limit: ts }], [], 0.1, 2, 0, F, green);
     const a = Math.PI * 0.2 * 0.2, j = (a * a) / (4 * Math.PI);
     // I_xx = I_yy = j, I_xy = 0, e = (2, 0): β = F·2·j / j².
     const beta = (F * (2 * j)) / (j * j);
@@ -134,16 +134,18 @@ test('balance: one tip with an offset load, and two equal tips under a centred l
     assert.ok(Math.abs(one.beta - beta) / beta < 1e-9);
     assert.ok(Math.abs(one.maxU - u) / u < 1e-9);
     assert.ok(Math.abs(one.margin - 1 / u) < 1e-12);
-    const two = balance([{ x: -1, y: 0, d: 0.4 }, { x: 1, y: 0, d: 0.4 }], [], 0.1, 0, 0, F, ts, green);
+    const two = balance([{ x: -1, y: 0, d: 0.4, limit: ts }, { x: 1, y: 0, d: 0.4, limit: ts }], [], 0.1, 0, 0, F, green);
     assert.ok(Math.abs(two.sigmaTips[0] - two.sigmaTips[1]) < 1e-12);
     assert.ok(Math.abs(two.sigmaTips[0] - F / (2 * a)) < 1e-9);
-    assert.equal(balance([], [], 0.1, 0, 0, F, ts, green).margin, 0);
+    assert.equal(balance([], [], 0.1, 0, 0, F, green).margin, 0);
 });
 
 test('neck cuts lie inside the body: a spike on its apex tip has none, the cap on its stem still has one', () => {
-    const spike = check('spike', [tip(0, 0, 5, 0.28)]);
+    // Written for safety factor 1.5 (hold level medium): at heavy the apex region is a real neck.
+    const medium = normalizePeelSupportParams({ holdLevel: 'medium' });
+    const spike = check('spike', [tip(0, 0, 5, 0.28)], medium);
     assert.ok(!has(spike, 'g'), list(spike));
-    const bare = check('spike', []);
+    const bare = check('spike', [], medium);
     assert.ok(has(bare, 'e') && !has(bare, 'g'), list(bare));
     const cap = check('cap-on-stem', []);
     assert.ok(has(cap, 'g'), list(cap));
