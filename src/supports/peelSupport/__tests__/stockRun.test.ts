@@ -19,9 +19,11 @@ import { setModelMesh } from '../../autoSupport/meshStore';
 import { registerMeshForAutoBrace } from '../../autoBracing/meshGeometryStore';
 import { buildFixtures } from '../fixtures';
 import {
-    normalizePeelSupportParams, styleContactMm, STYLE_SPECS, SUPPORT_STYLES, type PeelSupportParams,
+    HOLD_LEVELS, normalizePeelSupportParams, styleContactMm, STYLE_SPECS, SUPPORT_STYLES, type PeelSupportParams, type SupportStyle,
 } from '../params';
-import { columnShortfalls, computePeelSupportPlan, type PeelRunResult } from '../peelPlan';
+import { checkerTips, columnShortfalls, computePeelSupportPlan, type PeelRunResult } from '../peelPlan';
+import { rasterizeSoup } from '../layerStack';
+import { runChecker } from '../checker/checker';
 import { tipsFromSupportState } from '../tips';
 import { PEEL_AUTO_BRACING, PEEL_SIZING_BANDS, PEEL_STOCK_AUTO_SUPPORT } from '../stockInputs';
 
@@ -137,4 +139,50 @@ test('column rule enforced: upgraded fine tips get their columns thickened, none
     assert.ok(r.summary.thickenedColumns > 0);
     assert.equal(r.summary.thinColumns.length, 0);
     assert.equal(columnShortfalls(r.plan.support, 'flat-disc', params, new Set(r.tips.map((t) => t.entityId!).filter(Boolean))).length, 0);
+});
+
+test('hold levels, flat disc (standard): light < medium < heavy, ratios within 15% of the safety-factor ratios; light checked at heavy fails (e)', () => {
+    const runs = HOLD_LEVELS.map((holdLevel) => {
+        const params = normalizePeelSupportParams({ holdLevel, style: 'standard' });
+        return { holdLevel, params, r: runOn('flat-disc', params) };
+    });
+    const n = runs.map((x) => x.r.report.tipCount);
+    assert.ok(n[0] < n[1] && n[1] < n[2], `tips ${n.join(' < ')}`);
+    for (let i = 0; i < 3; i++) {
+        for (let j = i + 1; j < 3; j++) {
+            const want = runs[j].params.safetyFactors[runs[j].holdLevel] / runs[i].params.safetyFactors[runs[i].holdLevel];
+            const got = n[j] / n[i];
+            assert.ok(Math.abs(got / want - 1) <= 0.15, `${runs[j].holdLevel}/${runs[i].holdLevel}: ${got.toFixed(3)} vs ${want.toFixed(3)}`);
+        }
+    }
+    for (const x of runs) assert.equal(x.r.report.ok, true, `${x.holdLevel} passes at its own level`);
+    const light = runs[0].r;
+    const f = fx.get('flat-disc')!;
+    const heavy = normalizePeelSupportParams({ holdLevel: 'heavy', style: 'standard' });
+    const atHeavy = runChecker({
+        positions: f.positions, stack: rasterizeSoup(f.positions, { pxMm: heavy.analysisPxMm, layerHeightMm: 0.05 }), params: heavy,
+        tips: checkerTips(tipsFromSupportState(light.plan.support, 'flat-disc')),
+    });
+    assert.ok(atHeavy.counts.e > 0, 'the light result fails capacity (e) when checked at heavy');
+});
+
+test('hold levels, bridge: the P1–P4 tips are identical at all three levels', () => {
+    const geo = HOLD_LEVELS.map((holdLevel) => runOn('bridge', normalizePeelSupportParams({ holdLevel, style: 'standard' })).tips
+        .filter((t) => ['P1', 'P2', 'P3', 'P4'].includes(t.source))
+        .map((t) => `${t.source}:${t.x.toFixed(4)},${t.y.toFixed(4)},${t.z.toFixed(4)},${t.d.toFixed(4)}`).sort());
+    assert.ok(geo[0].length > 0);
+    assert.deepEqual(geo[1], geo[0]);
+    assert.deepEqual(geo[2], geo[0]);
+});
+
+test('styles, flat disc (medium): thick < standard < fine, each within 20% of count ∝ 1 / support strength', () => {
+    const params = (style: SupportStyle) => normalizePeelSupportParams({ holdLevel: 'medium', style });
+    const n = Object.fromEntries(SUPPORT_STYLES.map((s) => [s, runOn('flat-disc', params(s)).report.tipCount])) as Record<SupportStyle, number>;
+    assert.ok(n.thick < n.standard && n.standard < n.fine, `${n.thick} < ${n.standard} < ${n.fine}`);
+    const hold = params('standard').tipHoldAreaMm2;
+    for (const s of ['fine', 'thick'] as const) {
+        const want = hold.standard / hold[s];
+        const got = n[s] / n.standard;
+        assert.ok(Math.abs(got / want - 1) <= 0.2, `${s}/standard: ${got.toFixed(3)} vs ${want.toFixed(3)}`);
+    }
 });

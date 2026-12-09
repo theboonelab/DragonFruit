@@ -28,6 +28,9 @@ export interface CheckerLayerRow { layer: number; z: number; forceN: number; cap
 export interface SuctionCup { firstLayer: number; lastLayer: number; zFrom: number; zTo: number; maxAreaMm2: number; x: number; y: number; text: string }
 export interface CheckerReport {
     ok: boolean;
+    /** Hold level and safety factor the pull was checked at. */
+    holdLevel: string;
+    safetyFactor: number;
     violations: CheckerViolation[];
     counts: Record<CheckerRule, number>;
     minCapacityMargin: CheckerMargin | null;
@@ -794,6 +797,8 @@ export function runChecker(input: CheckerInput): CheckerReport {
 
     return {
         ok: violations.length === 0,
+        holdLevel: p.holdLevel,
+        safetyFactor: sf,
         violations,
         counts,
         minCapacityMargin: minCap,
@@ -998,6 +1003,7 @@ export function checkerSummary(report: CheckerReport): string {
     const lines: string[] = [];
     const n = report.violations.length;
     lines.push(n === 0 ? 'SAFE: no problems found' : `NOT SAFE: ${n} ${n === 1 ? 'problem' : 'problems'}`);
+    lines.push(`Checked at hold level ${report.holdLevel}: tips must hold ${report.safetyFactor}× the pull`);
     const margins = [report.minCapacityMargin, report.minBalanceMargin, report.minNeckMargin]
         .filter((m): m is CheckerMargin => m !== null);
     const low = margins.reduce<CheckerMargin | null>((m, x) => (!m || x.value < m.value ? x : m), null);
