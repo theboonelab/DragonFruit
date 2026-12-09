@@ -30,6 +30,7 @@ import { AutoSupportPresetRow } from './autoSupport/AutoSupportPresetRow';
 import { selectAutoSupportPreset, useAutoSupportDialogChanges } from './autoSupport/AutoSupportPresets';
 import { AUTO_SUPPORT_SECTION_CARD, TIER_HINTS } from './autoSupport/autoSupportPanelTabs';
 import { PeelSupportSection } from '@/supports/peelSupport/ui/PeelSupportSection';
+import { stockControlsVisible } from '@/supports/peelSupport/ui/stockSwitch';
 /** Set to true while auto-support is busy (scanning or placing).
  *  Page-level overlay reads this to show the "Generating Supports"
  *  full-screen modal, matching the native island-scan modal style. */
@@ -116,6 +117,9 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
   // the settings dialog is what shows them here, where a run is started. Panel
   // state, like the Debug button that used to sit in the debug row.
   const [debugMode, setDebugMode] = React.useState(false);
+  // Patch (SUPPORT-OVERVIEW.md §11): every stock-run and stock-setting control below is
+  // hidden unless the developer switch is on (read at mount; nothing in the UI sets it).
+  const [showStock] = React.useState(stockControlsVisible);
   const [sizingDebug, setSizingDebugState] = React.useState<SizingDebugInfo | null>(null);
   const [showForestReport, setShowForestReport] = React.useState(false);
   const [forestReport, setForestReportState] = React.useState<ForestReport | null>(null);
@@ -315,21 +319,23 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
           left={(
             <>
               <PanelCollapseToggle expanded={expanded} onToggle={() => setExpanded(!expanded)} />
-              <h3 className="text-sm font-semibold" style={{ color: 'var(--text-strong)' }}>{_(msg`Auto Supports (Beta)`)}</h3>
+              <h3 className="text-sm font-semibold" style={{ color: 'var(--text-strong)' }}>Auto Supports (peel-aware)</h3>
             </>
           )}
-          right={(
-            <IconButton onClick={openSettings} className="!p-1.5" title={_(msg`Auto-support settings`)}>
+          right={showStock ? (
+            <IconButton onClick={openSettings} className="!p-1.5" title={_(msg`Auto-support settings`)} data-stock-control="settings">
               <Settings className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
             </IconButton>
-          )}
+          ) : undefined}
         />
 
 
         {expanded && (
           <div className="px-2.5 pb-3 space-y-2.5">
-            {/* Run button — always at top */}
+            {/* Stock run button (developer switch only) */}
+            {showStock && (
             <Button
+              data-stock-control="generate"
               onClick={() => { void handleRun(); }}
               disabled={!canRun}
               title={_(msg`Scan for islands if needed, then place automatic supports on this model`)}
@@ -344,6 +350,7 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
             >
               {busy ? _(msg`Running…`) : _(msg`Generate Supports`)}
             </Button>
+            )}
 
             {/* Peel-aware supports (patch): own button, settings and report. */}
             <PeelSupportSection
@@ -352,10 +359,13 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
               onBusyChange={(v) => { setBusy(v); setAutoSupportBusy(v); }}
               onProgress={setAutoSupportProgress}
               onBeforeRun={onBeforeRun}
+              autoLift={showStock ? undefined : autoLift}
+              onAutoLiftChange={showStock ? undefined : onAutoLiftChange}
             />
 
-            {/* Island counts */}
-            <div className="rounded-md border p-2" style={AUTO_SUPPORT_SECTION_CARD}>
+            {/* Island counts (stock run's input; developer switch only) */}
+            {showStock && (
+            <div className="rounded-md border p-2" style={AUTO_SUPPORT_SECTION_CARD} data-stock-control="island-counts">
               <div className="grid grid-cols-3 gap-2 text-center">
                 {([
                   { id: 'voxel', label: _(msg`Voxel`), count: islands.voxelIslands.length },
@@ -371,6 +381,7 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
                 ))}
               </div>
             </div>
+            )}
 
             {/* Run-policy selector: every preset the store holds, built-in and
                 custom alike, so a profile a user saved is pickable from the panel
@@ -378,6 +389,7 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
                 block (the store's contract) and copies it into the dialog's draft;
                 the trunk preset (manual placement) is deliberately not touched.
                 Beside it, the Auto-Lift flag the run's clearance depends on. */}
+            {showStock && (
             <AutoSupportPresetRow
               presets={presets}
               activeId={activePresetId}
@@ -386,11 +398,12 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
               autoLift={autoLift}
               onAutoLiftChange={onAutoLiftChange}
             />
+            )}
 
             {/* The last run's diagnostics, behind Debug mode in the settings
                 dialog: the panel is where a run is started, so it is where its
                 report is read. */}
-            {debugMode && (
+            {showStock && debugMode && (
               <AutoSupportRunDiagnostics
                 sizingDebug={sizingDebug}
                 forestReport={forestReport}
@@ -400,7 +413,7 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
 
             {!hasGeometry && (
               <div className="text-[10px] italic text-center" style={{ color: 'var(--text-muted)' }}>
-                {_(msg`Load a model and scan for islands.`)}
+                {showStock ? _(msg`Load a model and scan for islands.`) : 'Load a model.'}
               </div>
             )}
           </div>
@@ -453,7 +466,7 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
         )}
       </StructuredDialogModal>
 
-      {showSettings && createPortal(
+      {showStock && showSettings && createPortal(
         <div
           className="fixed inset-0 z-[60] flex items-stretch justify-center bg-black/58 backdrop-blur-sm p-5 ui-modal-backdrop-enter"
           onMouseDown={(event) => {
@@ -568,7 +581,7 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
       </StructuredDialogModal>
 
       <StructuredDialogModal
-        open={showReplaceDialog}
+        open={showStock && showReplaceDialog}
         ariaLabel={_(msg`Existing Supports Detected`)}
         title={_(msg`Existing Supports Detected`)}
         subtitle={_(msg`This model already has supports. How would you like to proceed?`)}

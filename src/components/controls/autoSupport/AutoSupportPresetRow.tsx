@@ -76,10 +76,8 @@ export function AutoSupportPresetRow({
   autoLift,
   onAutoLiftChange,
 }: AutoSupportPresetRowProps) {
-  const { _ } = useLingui();
-
   return (
-    <div className="flex gap-1.5">
+    <div className="flex gap-1.5" data-stock-control="preset-row">
       <div className="min-w-0 flex-1">
         <AutoSupportPresetSelect
           presets={presets}
@@ -93,17 +91,37 @@ export function AutoSupportPresetRow({
           is on. The label states the state as well — "Auto-Lift ON" / "Auto-Lift
           OFF" — so the button reads the same to someone who cannot tell the accent
           fill from the quiet one, and so a screenshot of the row is unambiguous. */}
-      <Button
-        onClick={() => onAutoLiftChange(!autoLift)}
-        aria-pressed={autoLift}
-        title={_(AUTO_LIFT_HINT)}
-        variant="secondary"
-        size="auto"
-        className="min-w-0 flex-1 !h-8 px-2 text-[11px]"
-        style={autoLift ? ON_STYLE : OFF_STYLE}
-      >
-        <span className="truncate">{_(autoLift ? AUTO_LIFT_ON : AUTO_LIFT_OFF)}</span>
-      </Button>
+      <AutoLiftToggle autoLift={autoLift} onAutoLiftChange={onAutoLiftChange} />
     </div>
   );
 }
+
+/**
+ * The Auto-Lift toggle on its own (patch): the peel-aware panel keeps it while the
+ * preset row beside it is hidden.
+ */
+export function AutoLiftToggle({ autoLift, onAutoLiftChange, className = 'min-w-0 flex-1 !h-8 px-2 text-[11px]' }: {
+  autoLift: boolean;
+  onAutoLiftChange: (enabled: boolean) => void;
+  className?: string;
+}) {
+  const { _ } = useLingui();
+  return (
+    <Button
+      onClick={() => onAutoLiftChange(!autoLift)}
+      aria-pressed={autoLift}
+      title={_(AUTO_LIFT_HINT)}
+      variant="secondary"
+      size="auto"
+      className={className}
+      style={autoLift ? ON_STYLE : OFF_STYLE}
+      data-auto-lift={autoLift ? 'on' : 'off'}
+    >
+      <span className="truncate">{_(autoLift ? AUTO_LIFT_ON : AUTO_LIFT_OFF)}</span>
+    </Button>
+  );
+}
+
+/** The app's toggle treatment, for the patch's segmented selectors. */
+export const TOGGLE_ON_STYLE = ON_STYLE;
+export const TOGGLE_OFF_STYLE = OFF_STYLE;

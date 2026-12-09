@@ -14,7 +14,7 @@ import {
     colOfX, layerMidZ, layerOfZ, paintLayer, pixelCenterX, pixelCenterY, rasterizeSoup, rowOfY,
     type LayerStack,
 } from './layerStack';
-import { bodyAt, buildLayerGraph, regionAtPixel, type LayerGraph, type Region } from './layerGraph';
+import { bodyAt, buildLayerGraph, regionAtPixel, type LayerGraph } from './layerGraph';
 import { meshMinima, rasterizeDownFacing, type MeshMinimum, type SurfaceRaster } from './surfaceRaster';
 import {
     contactArea, coverageRadius, finerStyle, nearestStyle, peelPressure, safetyFactorOf, styleContactMm, tipCapacity, tipStrength,

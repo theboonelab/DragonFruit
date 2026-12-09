@@ -17,6 +17,8 @@ import { computePlateContact, type CheckerReport } from './checker/checker';
 import { worldSoupFromMesh } from './layerStack';
 import { slicerSupportSoup } from './plateGeometry';
 import { PEEL_AUTO_BRACING, PEEL_SIZING_BANDS, peelAutoSupportSettings } from './stockInputs';
+import { commitReplacingPlan, stateWithoutModelSupports } from './replace';
+import type { SupportState } from '../types';
 
 /** v2 (2026-12-09 amendment): hold level, support style, per-style strength. v1 values are not carried over. */
 export const PEEL_SUPPORT_STORAGE_KEY = 'dragonfruit.peelSupport.settings.v2';
@@ -118,7 +120,9 @@ function request(target: Worker, payload: PeelWorkerPayload, onProgress?: (p: { 
     });
 }
 
-function buildPayload(modelId: string, mode: PeelWorkerPayload['mode'], params: PeelSupportParams, layerHeightMm: number): PeelWorkerPayload {
+function buildPayload(
+    modelId: string, mode: PeelWorkerPayload['mode'], params: PeelSupportParams, layerHeightMm: number, baseState: SupportState = getSnapshot(),
+): PeelWorkerPayload {
     const mesh = getModelSourceMesh(modelId);
     if (!mesh) throw new Error('peel-aware supports: the model has no mesh yet');
     // The stock machinery gets fixed values only (stockInputs.ts); the worker installs them again.
@@ -130,7 +134,7 @@ function buildPayload(modelId: string, mode: PeelWorkerPayload['mode'], params: 
         modelId,
         sizingBands: { ...PEEL_SIZING_BANDS },
         appSettings: { ...app, autoSupport: peelAutoSupportSettings(params.style), autoBracing: { ...PEEL_AUTO_BRACING } },
-        baseState: getSnapshot(),
+        baseState,
         mesh: serializeModelMesh(mesh),
         meshKey: modelMeshKey(mesh),
     };
@@ -179,15 +183,24 @@ export interface PeelRunOutcome {
 }
 
 /** Plan peel-aware supports for the model, commit them (one undo step) and return the report. */
+/**
+ * Generate. `existing` = what to do with the supports the model has: 'add' keeps and
+ * counts them (the run before the amendment); 'replace' plans on the bare model (the
+ * store's own cascade, store untouched until the commit) and commits as one undo step
+ * back to the supports as they were.
+ */
 export async function runPeelSupports(
     modelId: string,
     settings: PeelSupportParams,
     onProgress?: (p: { phase: string; done: number; total: number }) => void,
+    existing: 'add' | 'replace' = 'add',
 ): Promise<PeelRunOutcome> {
     const inputs = printInputs();
     const params = normalizePeelSupportParams({ ...settings, liftSpeedMmMin: inputs.liftSpeedMmMin });
-    const out = await runRequest(buildPayload(modelId, 'plan', params, inputs.layerHeightMm), onProgress);
-    const result = commitAutoPlacePlan(out.plan);
+    const before = getSnapshot();
+    const bare = existing === 'replace' ? stateWithoutModelSupports(before, modelId) : { state: before, removed: 0 };
+    const out = await runRequest(buildPayload(modelId, 'plan', params, inputs.layerHeightMm, bare.state), onProgress);
+    const result = existing === 'replace' ? commitReplacingPlan(out.plan, before, bare.removed) : commitAutoPlacePlan(out.plan);
     addPlateContact(modelId, out.report, inputs.layerHeightMm);
     console.log('[PeelSupport]', out.summary ? JSON.stringify({ ...out.summary, unsatisfiable: out.summary.unsatisfiable.length }) : '',
         `checker ok=${out.report.ok} violations=${out.report.violations.length}`);

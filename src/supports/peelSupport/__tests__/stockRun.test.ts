@@ -12,8 +12,11 @@ import { getSettings, setSettings } from '../../Settings/state';
 import { getAutoSupportPresetsServerSnapshot } from '../../Settings/autoSupportPresets';
 import { SIZING_BANDS } from '../../autoSupport/settings';
 import { createDefaultAutoBracingSettings } from '../../autoBracing/settings';
-import { clearHistory } from '../../../history/historyStore';
-import { getSnapshot, resetKickstandsInState, resetStore, setSnapshot } from '../../state';
+import { clearHistory, getUndoCount, undo } from '../../../history/historyStore';
+import { flushSupportEditHistory } from '../../history/supportEditHistory';
+import type { SupportState } from '../../types';
+import { getSnapshot, removeSupportEntitiesForModel, resetKickstandsInState, resetStore, setSnapshot } from '../../state';
+import { commitReplacingPlan, modelHasSupports, removeAllModelSupports, stateWithoutModelSupports } from '../replace';
 import { registerSupportHistoryHandlers } from '../../history/useSupportHistoryHandlers';
 import { setModelMesh } from '../../autoSupport/meshStore';
 import { registerMeshForAutoBrace } from '../../autoBracing/meshGeometryStore';
@@ -30,7 +33,8 @@ import { PEEL_AUTO_BRACING, PEEL_SIZING_BANDS, PEEL_STOCK_AUTO_SUPPORT } from '.
 
 const fx = new Map(buildFixtures().map((f) => [f.name, f]));
 
-function runOn(name: string, params: PeelSupportParams, before?: () => void): PeelRunResult {
+/** `before` may return the base state the run starts from (default: the store). */
+function runOn(name: string, params: PeelSupportParams, before?: () => SupportState | void): PeelRunResult {
     const f = fx.get(name)!;
     initializeBVH();
     const geometry = new THREE.BufferGeometry();
@@ -42,20 +46,21 @@ function runOn(name: string, params: PeelSupportParams, before?: () => void): Pe
     clearHistory();
     const dispose = registerSupportHistoryHandlers();
     setSettings(createDefaultSettings());
-    before?.();
+    const base = before?.() ?? undefined;
     const mesh = new THREE.Mesh(geometry);
     mesh.updateMatrixWorld(true);
     setModelMesh(name, mesh);
     registerMeshForAutoBrace(name, geometry, mesh.matrixWorld);
     try {
-        return computePeelSupportPlan({ modelId: name, mesh, baseState: getSnapshot(), params, layerHeightMm: 0.05 });
+        return computePeelSupportPlan({ modelId: name, mesh, baseState: base ?? getSnapshot(), params, layerHeightMm: 0.05 });
     } finally {
         setModelMesh(name, null);
         dispose();
     }
 }
 
-const signature = (r: PeelRunResult, name: string) => tipsFromSupportState(r.plan.support, name)
+const signature = (r: PeelRunResult, name: string) => stateSignature(r.plan.support, name);
+const stateSignature = (state: SupportState, name: string) => tipsFromSupportState(state, name)
     .map((t) => `${t.typeId}:${t.x.toFixed(4)},${t.y.toFixed(4)},${t.z.toFixed(4)},${t.contactDiameterMm.toFixed(4)}`)
     .sort();
 
@@ -208,5 +213,87 @@ test('plate contact from the slicer geometry: a lifted part counts feet + raft; 
             assert.ok(Math.abs(c.partMm2 - area) <= 0.05 * area, `${name}: part ${c.partMm2} vs first layer ${area}`);
             assert.ok(c.totalMm2 >= c.partMm2);
         }
+    }
+});
+
+/** The state as the store holds it (normalised: e.g. every entity carries its typeId). Sets the store. */
+function stored(state: SupportState): SupportState {
+    setSnapshot(state);
+    return getSnapshot();
+}
+
+/** Every entity in the store's records, as JSON, sorted: "the identical set". */
+function entities(state: SupportState): string[] {
+    const out: string[] = [];
+    for (const [key, value] of Object.entries(state)) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+        for (const [id, e] of Object.entries(value as Record<string, unknown>)) {
+            if (e && typeof e === 'object' && (e as { id?: unknown }).id === id) out.push(`${key}:${JSON.stringify(e)}`);
+        }
+    }
+    return out.sort();
+}
+
+test('Replace all: planning on the bare model = generating on the bare model; one undo step back to the old supports', () => {
+    const name = 'offshoot';
+    const params = normalizePeelSupportParams({ holdLevel: 'medium', style: 'standard' });
+    const bare = runOn(name, params);
+    const old = stored(runOn(name, normalizePeelSupportParams({ holdLevel: 'heavy', style: 'thick' })).plan.support);
+    assert.notDeepEqual(signature(bare, name), stateSignature(old, name));
+
+    // The pure removal leaves what the store's own removal leaves.
+    setSnapshot(old);
+    removeSupportEntitiesForModel(name);
+    const viaStore = entities(getSnapshot());
+    assert.deepEqual(entities(stateWithoutModelSupports(old, name).state), viaStore);
+    assert.deepEqual(viaStore, []);
+
+    let removed = 0;
+    const replaced = runOn(name, params, () => {
+        setSnapshot(old);
+        const b = stateWithoutModelSupports(getSnapshot(), name);
+        removed = b.removed;
+        return b.state;
+    });
+    assert.ok(removed > 0);
+    assert.deepEqual(signature(replaced, name), signature(bare, name));
+    assert.deepEqual(entities(getSnapshot()), entities(old), 'the store keeps the old supports until the commit');
+
+    const dispose = registerSupportHistoryHandlers();
+    try {
+        clearHistory();
+        const before = getSnapshot();
+        commitReplacingPlan(replaced.plan, before, removed);
+        assert.equal(getUndoCount(), 1, 'one undo step');
+        const after = entities(getSnapshot());
+        assert.deepEqual(after, entities(stored(replaced.plan.support)));
+        undo();
+        assert.deepEqual(entities(getSnapshot()), entities(old), 'undo restores the previous supports');
+    } finally {
+        dispose();
+    }
+});
+
+test('Remove all supports: every support and brace of the model goes, one undo step restores the identical set', () => {
+    const name = 'offshoot';
+    const old = stored(runOn(name, normalizePeelSupportParams({ holdLevel: 'medium' })).plan.support);
+    const dispose = registerSupportHistoryHandlers();
+    try {
+        setSnapshot(old);
+        clearHistory();
+        assert.ok(modelHasSupports(getSnapshot(), name));
+        const n = removeAllModelSupports(name);
+        assert.ok(n > 0);
+        assert.equal(modelHasSupports(getSnapshot(), name), false);
+        assert.deepEqual(entities(getSnapshot()), [], 'nothing of the model left (supports, braces, roots, tips)');
+        flushSupportEditHistory();
+        assert.equal(getUndoCount(), 1, 'one undo step');
+        assert.equal(removeAllModelSupports(name), 0, 'nothing to remove → no history entry');
+        flushSupportEditHistory();
+        assert.equal(getUndoCount(), 1);
+        undo();
+        assert.deepEqual(entities(getSnapshot()), entities(old), 'undo restores the identical set');
+    } finally {
+        dispose();
     }
 });
