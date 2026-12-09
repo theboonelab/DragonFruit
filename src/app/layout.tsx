@@ -23,7 +23,7 @@ const geistMono = Geist_Mono({
 
 // i18n-ignore-start: static HTML metadata, rendered before any locale is known; product and org names
 export const metadata: Metadata = {
-  title: "DragonFruit",
+  title: "DragonFruit (patched)",
   description: "DragonFruit by Open Resin Alliance",
 };
 // i18n-ignore-end

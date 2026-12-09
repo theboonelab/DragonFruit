@@ -95,11 +95,18 @@ pub async fn check_updates(
         Ok(None)
     }
 
+    // Patched build (theboonelab/DragonFruit): never offer the official
+    // installer — it installs stock DragonFruit over %LOCALAPPDATA%\DragonFruit.
     #[cfg(not(target_os = "linux"))]
-    check_updates_impl(app_handle, channel, allow_same_version.unwrap_or(false)).await
+    {
+        let _ = (app_handle, channel, allow_same_version);
+        info!("[updater] patched build — skipping the update check");
+        Ok(None)
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)] // unused in the patched build (see check_updates)
 async fn check_updates_impl(
     app_handle: UpdaterAppHandle,
     channel: Option<String>,

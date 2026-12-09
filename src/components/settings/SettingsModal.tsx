@@ -1650,7 +1650,7 @@ export function SettingsModal({
                                     : 'color-mix(in srgb, var(--surface-1), transparent 8%)',
                                 }}
                               >
-                                {copied ? '✓ Copied!' : `Version ${DRAGONFRUIT_VERSION}`}
+                                {copied ? '✓ Copied!' : `Version ${DRAGONFRUIT_VERSION} (patched)`}
                               </span>
                             </Tooltip>
                             <span
