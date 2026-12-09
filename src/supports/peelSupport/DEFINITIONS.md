@@ -83,15 +83,19 @@ flat past the last pair). `partGreenStrengthNPerMm2` = green strength (N/mm²).
 
 ## Overhang depth D (rule 3, and the bridge gap rule)
 
-Computed layer by layer from layer 0 up, for every solid pixel q of layer k:
+Computed layer by layer from layer 0 up. Every solid pixel q of layer k carries
+(D, age); N_heal = ceil(1.0 / h) layers (1 mm of material makes a part stiff: a
+ledge growing off older material is measured from that material).
 
-1. Not fresh: D(q) = min of D over solid pixels of layer k−1 within Chebyshev 1 of
-   q; if none, within Chebyshev 2; if none (or k = 0), 0.
-2. Tip pixels of tips attached at layer k: D = 0.
+1. Not fresh: p* = the solid pixel of layer k−1 within Chebyshev 1 of q with the
+   smallest D (ties: smallest age, then smallest pixel index); if none, the same
+   within Chebyshev 2. D(q) = D(p*), age(q) = age(p*) + 1, and D(q) = 0 when
+   age(q) > N_heal. No p* (or k = 0): D = 0.
+2. Tip pixels of tips attached at layer k: D = 0, age 0.
 3. Fresh: D(q) = min over seeds s of D(s) + geodesic length from s to q through
-   fresh pixels (8-connected, steps px / √2·px). Seeds: supported pixels
+   fresh pixels (8-connected, steps px / √2·px), age 0. Seeds: supported pixels
    (with their D from step 1) and tip pixels (D = 0). A fresh pixel no seed
-   reaches: D = +∞.
+   reaches: D = +∞ (also healed to 0 after N_heal layers by step 1).
 
 ## Rules (checker letters)
 
@@ -131,8 +135,10 @@ Computed layer by layer from layer 0 up, for every solid pixel q of layer k:
   Violation when < 1. No anchors → 0.
 - **(g) Neck margin**: Anc = regions of B in layers < k reachable from B's layer-k
   regions by following parent links downward only. A_anc(j) = px² × pixels of Anc
-  regions in layer j. Cut layers: 1 ≤ j ≤ k−1 with A_anc(j) ≤ A_anc(j−1) and
-  A_anc(j) ≤ A_anc(j+1) (A_anc(k) = B's layer-k area). Cut capacity(j) = green ×
+  regions in layer j. j_low = the lowest layer holding an Anc region. Cut layers:
+  j_low < j ≤ k−1 with A_anc(j) ≤ A_anc(j−1) and A_anc(j) ≤ A_anc(j+1)
+  (A_anc(k) = B's layer-k area). Layers where the body does not exist yet are
+  never cuts (that holding is rule (e)). Cut capacity(j) = green ×
   A_anc(j) + Σ tipCapacity of grounded tips attached to Anc regions of layers > j
   or to B's layer-k regions. Neck margin = min over cuts of capacity / F_design
   (no cut → ∞). Violation when < 1.
