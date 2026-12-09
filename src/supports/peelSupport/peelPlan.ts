@@ -270,9 +270,13 @@ export function computePeelSupportPlan(input: PeelRunInput): PeelRunResult {
     const finalTips = tipsFromSupportState(draft, modelId);
     const report = runChecker({ positions, stack, params, tips: checkerTips(finalTips), unsatisfiable: planned.unsatisfiable });
 
-    const placed = countEntities(draft, modelId);
-    const baseCounts = countEntities(baseState, modelId);
-    for (const d of SUPPORT_TYPES) placed[d.id] = Math.max(0, placed[d.id] - baseCounts[d.id]);
+    // Entities this run added (ids absent before), per type.
+    const placed = emptyPlaced();
+    for (const d of SUPPORT_TYPES) {
+        const before = baseState[d.location.key] as unknown as Record<string, unknown> | undefined;
+        const after = draft[d.location.key] as unknown as Record<string, { modelId?: string }> | undefined;
+        for (const [id, e] of Object.entries(after ?? {})) if (e.modelId === modelId && !(before && id in before)) placed[d.id]++;
+    }
     const plan: AutoSupportPlan = {
         before: baseState,
         support: draft,
