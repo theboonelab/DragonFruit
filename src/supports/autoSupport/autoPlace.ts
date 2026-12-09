@@ -979,7 +979,7 @@ export function logAutoPlaceTimings(timings: AutoPlaceTimings | null | undefined
  * This is the same sequence used by manual placement clicks.
  * Returns the decision kind so the orchestrator can tally.
  */
-function placeOneCandidate(
+export function placeOneCandidate(
     candidate: CandidatePoint,
     draft: SupportState,
     _settingsOverride: Partial<AutoSupportSettings> | undefined,
