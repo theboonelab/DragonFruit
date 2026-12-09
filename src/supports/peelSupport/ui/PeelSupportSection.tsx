@@ -92,6 +92,9 @@ function reportText(outcome: PeelRunOutcome): string {
         lines.push(`Peel-aware run: ${s.newTipCount} new tips (${s.manualTipCount} kept from before), ${s.supportCount} supports on the model.`);
         const by = Object.entries(s.tipsBySource).filter(([k, n]) => k !== 'existing' && n > 0).map(([k, n]) => `${k} ${n}`).join(', ');
         if (by) lines.push(`Tips by pass: ${by}; stepped up to heavy: ${s.upgrades}; spots no column could reach: ${s.placementFailures}.`);
+        lines.push(s.thinColumns.length === 0
+            ? 'Columns: every new column is thicker than 2× its tip and its height ÷ 25.'
+            : `Columns: ${s.thinColumns.length} new columns are thinner than 2× tip or height ÷ 25.`);
     } else {
         lines.push(`Check of the current supports: ${r.tipCount} tips.`);
     }

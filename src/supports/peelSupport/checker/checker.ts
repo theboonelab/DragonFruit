@@ -218,6 +218,10 @@ export function runChecker(input: CheckerInput): CheckerReport {
     // ── Dense per-layer grids ──────────────────────────────────────────────
     let Dprev = new Float32Array(N).fill(Infinity);
     let Dcur = new Float32Array(N).fill(Infinity);
+    /** Layers since the pixel's D was set (fresh or tip pixel: 0); D heals to 0 past nHeal. */
+    let Aprev = new Int32Array(N);
+    let Acur = new Int32Array(N);
+    const nHeal = Math.ceil(1.0 / h - 1e-9);
     const fresh = new Uint8Array(N);
     const patchLab = new Int32Array(N).fill(-1);
     const local = new Int32Array(N);
@@ -405,11 +409,14 @@ export function runChecker(input: CheckerInput): CheckerReport {
             });
         }
 
-        // D step 1: inherit the lowest D within Chebyshev 1 (else 2) below; 0 when none.
+        // D step 1: inherit the lowest D within Chebyshev 1 (else 2) below, with the youngest age
+        // among those + 1; D is 0 when none, or once the age passes nHeal. Candidates equal in D and
+        // age give the same result, so the pixel-index tie-break needs no code. The age of a D = 0
+        // pixel never changes a D, so it is left at 0.
         for (let i = 0; i < nRuns; i++) {
             const r = runs[i * 3], x0 = runs[i * 3 + 1], x1 = runs[i * 3 + 2];
             const mid = (r + PAD) * S + PAD;
-            if (k === 0) { Dcur.fill(0, mid + x0, mid + x1); continue; }
+            if (k === 0) { Dcur.fill(0, mid + x0, mid + x1); Acur.fill(0, mid + x0, mid + x1); continue; }
             const up = mid - S, dn = mid + S;
             for (let c = x0 - 1, j = 0; c <= x1; c++, j++) {
                 let m = Dprev[up + c];
@@ -418,20 +425,31 @@ export function runChecker(input: CheckerInput): CheckerReport {
                 colMin[j] = m;
             }
             for (let c = x0, j = 0; c < x1; c++, j++) {
+                const at = mid + c;
                 let m = colMin[j];
                 if (colMin[j + 1] < m) m = colMin[j + 1];
                 if (colMin[j + 2] < m) m = colMin[j + 2];
+                let reach = 1;
                 if (m === Infinity) {
-                    const at = mid + c;
+                    reach = 2;
                     for (let dr = -2; dr <= 2; dr++) {
                         for (let dc = -2; dc <= 2; dc++) {
                             const v = Dprev[at + dr * S + dc];
                             if (v < m) m = v;
                         }
                     }
-                    if (m === Infinity) m = 0;
                 }
-                Dcur[mid + c] = m;
+                if (m === 0 || m === Infinity) { Dcur[at] = 0; Acur[at] = 0; continue; }
+                let age = 0x7fffffff;
+                for (let dr = -reach; dr <= reach; dr++) {
+                    for (let dc = -reach; dc <= reach; dc++) {
+                        const o = at + dr * S + dc;
+                        if (Dprev[o] === m && Aprev[o] < age) age = Aprev[o];
+                    }
+                }
+                age++;
+                Dcur[at] = age > nHeal ? 0 : m;
+                Acur[at] = age;
             }
         }
 
@@ -464,10 +482,10 @@ export function runChecker(input: CheckerInput): CheckerReport {
                 freshList.push(at);
             }
         }
-        for (const q of freshList) Dcur[q] = UNREACH;
+        for (const q of freshList) { Dcur[q] = UNREACH; Acur[q] = 0; }
         // D step 2: tip pixels.
         for (const ti of attachedHere) {
-            for (const q of tips[ti].pixels) if (Dcur[q] !== Infinity) Dcur[q] = 0;
+            for (const q of tips[ti].pixels) if (Dcur[q] !== Infinity) { Dcur[q] = 0; Acur[q] = 0; }
         }
 
         // D step 3: geodesic from supported seeds and tip pixels through fresh pixels.
@@ -687,12 +705,9 @@ export function runChecker(input: CheckerInput): CheckerReport {
                 addFail(failF, 'f', root, { layer: k, value: bres, x: b.worstX, y: b.worstY, body: root, pixels: 0, text: `${tag(k)}: ${what}` });
             }
             if (neck.margin < 1) {
-                const what = neck.area > 0
-                    ? `thin section at z ${f2(zmid(neck.layer))} mm (${f1(neck.area)} mm²) holds ${f1(neck.cap)} N`
-                    : `below z ${f2(zmid(neck.layer + 1))} mm only its tips hold it, ${f1(neck.cap)} N`;
                 addFail(failG, 'g', root, {
                     layer: k, value: neck.margin, x: neck.x, y: neck.y, body: root, pixels: 0,
-                    text: `${tag(k)}: ${what} of a ${f1(Fd)} N pull, margin ${f2(neck.margin)}`,
+                    text: `${tag(k)}: thin section at z ${f2(zmid(neck.layer))} mm (${f1(neck.area)} mm²) holds ${f1(neck.cap)} N of a ${f1(Fd)} N pull, margin ${f2(neck.margin)}`,
                 });
             }
         }
@@ -716,6 +731,7 @@ export function runChecker(input: CheckerInput): CheckerReport {
             Dprev.fill(Infinity, mid + prevRuns[i + 1], mid + prevRuns[i + 2]);
         }
         const t = Dprev; Dprev = Dcur; Dcur = t;
+        const ta = Aprev; Aprev = Acur; Acur = ta;
         prevRuns = runs; prevRows = rows; prevRegion = runRegion; prevGaps = gaps;
     }
     for (const r of RULES) for (const o of open.get(r)!) closeRun(r, o);
@@ -897,7 +913,7 @@ export function runChecker(input: CheckerInput): CheckerReport {
         return -1;
     }
 
-    /** Rule (g): the weakest cut through the layers that carry body `regs` (its layer-k regions). */
+    /** Rule (g): the weakest cut through the layers above the lowest that carries body `regs` (its layer-k regions). */
     function neckOf(regs: number[], k: number, Fd: number) {
         const best = { margin: Infinity, layer: -1, x: 0, y: 0, area: 0, cap: 0 };
         if (k < 2) return best;
@@ -922,9 +938,9 @@ export function runChecker(input: CheckerInput): CheckerReport {
             if (m < best.margin) Object.assign(best, { margin: m, layer: j, x: cx, y: cy, area: area * pa, cap });
         };
         for (let j = k - 1; j >= 1; j--) {
-            if (cur.length === 0) { consider(j, 0, T); break; }
-            cx = sum(cur, regSx) / aCur; cy = sum(cur, regSy) / aCur;
             const below = down(cur), aBelow = sum(below, regN);
+            if (below.length === 0) break;
+            cx = sum(cur, regSx) / aCur; cy = sum(cur, regSy) / aCur;
             if (aCur <= aBelow && aCur <= aUp) consider(j, aCur, green * pa * aCur + T);
             T += sum(cur, regTipCap);
             aUp = aCur; aCur = aBelow; cur = below;

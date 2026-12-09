@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildFixtures, buildTimingFixture, lathe } from '../../fixtures';
+import { buildFixtures, buildTimingFixture, lathe, prismXZ } from '../../fixtures';
 import { layerOfZ, rasterizeSoup, type LayerStack } from '../../layerStack';
 import { normalizePeelSupportParams, peelPressure, tipStrength } from '../../params';
 import { balance } from '../balance';
@@ -140,6 +140,60 @@ test('balance: one tip with an offset load, and two equal tips under a centred l
     assert.equal(balance([], [], 0.1, 0, 0, F, ts, green).margin, 0);
 });
 
+test('neck cuts lie inside the body: a spike on its apex tip has none, the cap on its stem still has one', () => {
+    const spike = check('spike', [tip(0, 0, 5, 0.28)]);
+    assert.ok(!has(spike, 'g'), list(spike));
+    const bare = check('spike', []);
+    assert.ok(has(bare, 'e') && !has(bare, 'g'), list(bare));
+    const cap = check('cap-on-stem', []);
+    assert.ok(has(cap, 'g'), list(cap));
+});
+
+test('a ledge off a block more than 1 mm thick is measured from the healed block', () => {
+    const positions = prismXZ([[0, 5], [10, 5], [10, 7], [11.5, 7], [11.5, 8], [0, 8]], -5, 5);
+    const tips: CheckerTip[] = [];
+    for (const x of [1, 3, 5, 7, 9]) for (const y of [-4, -2, 0, 2, 4]) tips.push(tip(x, y, 5));
+    const r = runChecker({ positions, stack: raster(positions), tips, params });
+    assert.ok(!has(r, 'c'), list(r));
+});
+
+/** Hand-built raised stack: 0.1 mm pixels, 0.25 mm layers (N_heal = 4); `layers[k]` holds (row, x0, x1) runs. */
+const synthetic = (layers: number[][]): LayerStack => ({
+    pxMm: 0.1, layerHeightMm: 0.25, zBaseMm: 5, originXMm: 0, originYMaxMm: 0.5, width: 40, height: 5,
+    layerCount: layers.length, runs: layers.map((r) => Int32Array.from(r)), onPlate: false,
+});
+/** Level down-facing rectangle from x0 to x1 over row 2 at height z. */
+const underside = (x0: number, x1: number, z: number) =>
+    new Float32Array([x0, 0.2, z, x0, 0.3, z, x1, 0.3, z, x0, 0.2, z, x1, 0.3, z, x1, 0.2, z]);
+
+test('overhang depth: inherited D holds for N_heal layers, then heals to 0', () => {
+    // Strip island on layer 0 held at its left end, a 0.4 mm ledge off its right end on layer m.
+    const ledgeAt = (m: number) => {
+        const layers = Array.from({ length: m + 1 }, (_, k) => [2, 2, k === m ? 36 : 32]);
+        const tips = [tip(0.25, 0.25, 5)];
+        return runChecker({ positions: underside(3.2, 3.6, 5 + m * 0.25), stack: synthetic(layers), tips, params })
+            .violations.filter((v) => v.rule === 'c');
+    };
+    const kept = ledgeAt(4);
+    assert.equal(kept.length, 1);
+    assert.ok(Math.abs(kept[0].value! - 2.7) < 0.01, `${kept[0].value}`);
+    assert.equal(ledgeAt(5).length, 0);
+});
+
+test('overhang depth: equal D inherits the youngest material, and +∞ heals the same way', () => {
+    // Untipped islands: A from layer 0, B on layer 2; one column over the gap between them, a ledge on layer m.
+    const ledgeAt = (m: number) => {
+        const layers = Array.from({ length: m + 1 }, (_, k) =>
+            k < 2 ? [2, 2, 11] : k === 2 ? [2, 2, 11, 2, 12, 22] : [2, 11, k === m ? 16 : 12]);
+        return runChecker({ positions: underside(1.2, 1.6, 5 + m * 0.25), stack: synthetic(layers), tips: [], params })
+            .violations.filter((v) => v.rule === 'c');
+    };
+    const young = ledgeAt(6);
+    assert.equal(young.length, 1);
+    assert.equal(young[0].value, Infinity);
+    assert.equal(ledgeAt(7).length, 0);
+});
+
 test('same input twice gives identical JSON', () => {
     const tips = [tip(0, 0, 5), tip(2, 0, 5), tip(12, 0, 14.5, 0.28)];
     assert.equal(reportToJson(check('offshoot', tips)), reportToJson(check('offshoot', tips)));
@@ -160,7 +214,9 @@ test('tips: attach up to 1 mm above, on pixel edges; far tips are unattached', (
 });
 
 test('unreachable undersides report D as infinity, written as "inf" in JSON', () => {
-    const r = check('offshoot', []);
+    // A ledge 0.5 mm over an untipped raised base: the base's +∞ D has not healed yet.
+    const step = prismXZ([[0, 5], [4, 5], [4, 5.5], [10, 5.5], [10, 6.5], [0, 6.5]], -2, 2);
+    const r = runChecker({ positions: step, stack: raster(step), tips: [], params });
     const c = r.violations.filter((v) => v.rule === 'c');
     assert.ok(c.length > 0, list(r));
     assert.equal(c[0].value, Infinity);

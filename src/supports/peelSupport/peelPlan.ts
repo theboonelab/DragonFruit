@@ -47,6 +47,8 @@ export interface PeelRunSummary {
     unsatisfiable: Unsatisfiable[];
     liftSpeedMmMin: number;
     layerHeightMm: number;
+    /** Planner columns thinner than overview §4 asks (after the stock sizing passes). */
+    thinColumns: ColumnShortfall[];
 }
 
 export interface PeelRunResult {
@@ -170,6 +172,38 @@ function countEntities(state: SupportState, modelId: string): Record<SupportType
     return counts;
 }
 
+export interface ColumnShortfall { entityId: string; typeId: string; shaftMm: number; requiredMm: number; heightMm: number; tipMm: number }
+
+/**
+ * Overview §4: shaft diameter ≥ max(shaft_tip_ratio × tip, column height / shaft_slenderness),
+ * for every trunk and branch of the model that carries a contact cone. Report only.
+ */
+export function columnShortfalls(state: SupportState, modelId: string, params: PeelSupportParams, only?: ReadonlySet<string>): ColumnShortfall[] {
+    const out: ColumnShortfall[] = [];
+    for (const typeId of ['trunk', 'branch'] as const) {
+        const descriptor = getSupportTypeDescriptor(typeId);
+        const coll = state[descriptor.location.key] as unknown as Record<string, {
+            modelId?: string; segments?: Array<{ diameter: number; topJoint?: { pos: THREE.Vector3Like }; bottomJoint?: { pos: THREE.Vector3Like } }>;
+            contactCone?: { pos: THREE.Vector3Like; profile?: { contactDiameterMm?: number } };
+        }> | undefined;
+        for (const [id, e] of Object.entries(coll ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+            if (e.modelId !== modelId || !e.contactCone || !e.segments?.length) continue;
+            if (only && !only.has(id)) continue;
+            const tip = e.contactCone.profile?.contactDiameterMm ?? 0;
+            let zLow = typeId === 'trunk' ? 0 : Infinity;
+            if (typeId === 'branch') {
+                for (const sg of e.segments) for (const j of [sg.topJoint, sg.bottomJoint]) if (j) zLow = Math.min(zLow, j.pos.z);
+                if (!Number.isFinite(zLow)) zLow = 0;
+            }
+            const height = Math.max(0, e.contactCone.pos.z - zLow);
+            const shaft = Math.min(...e.segments.map((sg) => sg.diameter));
+            const required = Math.max(params.shaftTipRatio * tip, height / params.shaftSlenderness);
+            if (shaft < required - 1e-6) out.push({ entityId: id, typeId, shaftMm: shaft, requiredMm: required, heightMm: height, tipMm: tip });
+        }
+    }
+    return out;
+}
+
 export function checkerTips(tips: SupportTip[]) {
     return tips.map((t) => ({ id: t.id, x: t.x, y: t.y, z: t.z, contactDiameterMm: t.contactDiameterMm, grounded: t.grounded }));
 }
@@ -268,6 +302,7 @@ export function computePeelSupportPlan(input: PeelRunInput): PeelRunResult {
             unsatisfiable: planned.unsatisfiable,
             liftSpeedMmMin: params.liftSpeedMmMin,
             layerHeightMm: input.layerHeightMm,
+            thinColumns: columnShortfalls(draft, modelId, params, new Set(placer.placedIds.keys())),
         },
     };
 }

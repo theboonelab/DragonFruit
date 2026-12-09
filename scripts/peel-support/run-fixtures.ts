@@ -190,7 +190,8 @@ for (const f of fixtures) {
         rows.push(row);
         const s = res.summary;
         console.log(`--- ${f.name} peel: ${row.supports} supports, ${row.tips} tips, ${ms.toFixed(0)} ms, sources ${JSON.stringify(s.tipsBySource)}, ` +
-            `failed placements ${s.placementFailures}, upgrades ${s.upgrades}, culled ${s.culled} (re-placed ${s.replaced})` +
+            `failed placements ${s.placementFailures}, upgrades ${s.upgrades}, culled ${s.culled} (re-placed ${s.replaced}), ` +
+            `thin columns ${s.thinColumns.length}${s.thinColumns.length ? ` e.g. ${JSON.stringify(s.thinColumns[0])}` : ''}` +
             (row.deterministic === undefined ? '' : `, deterministic ${row.deterministic}`));
         console.log(checkerSummary(res.report).replace(/^/gm, '    '));
         for (const v of res.report.violations.slice(0, 5)) console.log(`    - (${v.rule}) ${v.text}`);
