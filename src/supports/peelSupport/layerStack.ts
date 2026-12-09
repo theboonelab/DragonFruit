@@ -143,7 +143,7 @@ export function rasterizeSoup(positions: Float32Array, opts: RasterizeOptions): 
     const b = soupBounds(positions);
     const triCount = positions.length / 9;
     if (triCount === 0 || !Number.isFinite(b.minZ)) {
-        throw new Error('rasterizeSoup: empty mesh');
+        throw new Error('The model has no triangles - nothing to support (rasterizeSoup: empty mesh).');
     }
     const originX = b.minX - pad * px;
     const originYMax = b.maxY + pad * px;
