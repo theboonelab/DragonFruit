@@ -81,9 +81,11 @@ export function worldSoupFromMesh(mesh: THREE.Mesh): Float32Array {
     const out = new Float32Array(triCount * 9);
     const v = new THREE.Vector3();
     const m = mesh.matrixWorld;
+    // A mirroring pose flips the winding; swap two corners so normals still point out.
+    const order = m.determinant() < 0 ? [0, 2, 1] : [0, 1, 2];
     for (let t = 0; t < triCount; t++) {
         for (let j = 0; j < 3; j++) {
-            const vi = index ? index.getX(t * 3 + j) : t * 3 + j;
+            const vi = index ? index.getX(t * 3 + order[j]) : t * 3 + order[j];
             v.fromBufferAttribute(pos, vi).applyMatrix4(m);
             out[t * 9 + j * 3] = v.x;
             out[t * 9 + j * 3 + 1] = v.y;

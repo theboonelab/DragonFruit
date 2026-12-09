@@ -104,9 +104,9 @@ export function buildLayerGraph(stack: LayerStack): LayerGraph {
     let chainCount = 0;
 
     // Previous layer's gap runs (row, a, b), their component and that component's status.
-    let prevGaps = new Int32Array(0);
-    let prevGapRowStart = new Int32Array(H + 1);
-    let prevGapComp = new Int32Array(0);
+    let prevGaps: Int32Array = new Int32Array(0);
+    let prevGapRowStart: Int32Array = new Int32Array(H + 1);
+    let prevGapComp: Int32Array = new Int32Array(0);
     let prevCompExterior: boolean[] = [];
     let prevCompHole: number[] = []; // hole id per component, −1 for exterior
 

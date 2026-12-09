@@ -147,9 +147,9 @@ export class StockPlacer implements TipPlacer {
         // The cone must stay narrower than the shaft it sits on.
         if (diameterMm > cone.profile.bodyDiameterMm) return null;
         this.draft = draftAddEntity(this.draft, found.typeId, {
-            ...(found.entity as { id: string }),
+            ...(found.entity as { id: string } & Record<string, unknown>),
             contactCone: { ...cone, profile: { ...cone.profile, contactDiameterMm: diameterMm } },
-        });
+        } as { id: string });
         return diameterMm;
     }
 }

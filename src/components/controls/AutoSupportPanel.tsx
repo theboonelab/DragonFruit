@@ -29,6 +29,7 @@ import { AutoSupportRunDiagnostics } from './autoSupport/AutoSupportRunDiagnosti
 import { AutoSupportPresetRow } from './autoSupport/AutoSupportPresetRow';
 import { selectAutoSupportPreset, useAutoSupportDialogChanges } from './autoSupport/AutoSupportPresets';
 import { AUTO_SUPPORT_SECTION_CARD, TIER_HINTS } from './autoSupport/autoSupportPanelTabs';
+import { PeelSupportSection } from '@/supports/peelSupport/ui/PeelSupportSection';
 /** Set to true while auto-support is busy (scanning or placing).
  *  Page-level overlay reads this to show the "Generating Supports"
  *  full-screen modal, matching the native island-scan modal style. */
@@ -343,6 +344,15 @@ export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift
             >
               {busy ? _(msg`Running…`) : _(msg`Generate Supports`)}
             </Button>
+
+            {/* Peel-aware supports (patch): own button, settings and report. */}
+            <PeelSupportSection
+              activeModelId={activeModelId ?? null}
+              canRun={canRun}
+              onBusyChange={(v) => { setBusy(v); setAutoSupportBusy(v); }}
+              onProgress={setAutoSupportProgress}
+              onBeforeRun={onBeforeRun}
+            />
 
             {/* Island counts */}
             <div className="rounded-md border p-2" style={AUTO_SUPPORT_SECTION_CARD}>
