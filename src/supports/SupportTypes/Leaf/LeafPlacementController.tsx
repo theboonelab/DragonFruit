@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import { useHotkeyConfig } from '@/hotkeys/HotkeyContext';
 import { addSupportEntityWithHistory, asOneSupportEdit, subscribe, getSnapshot, addKnot } from '../../state';
 import type { SnapTarget } from '../../interaction/SnappingManager';
-import type { Vec3, Knot, Joint, Segment } from '../../types';
+import type { Vec3, Knot } from '../../types';
 import { leafPlacementStore, useLeafPlacementState } from './leafPlacementState';
 import { LEAF_HOTKEY_REARM_EVENT } from './useLeafPlacement';
 import { buildLeafData } from './leafBuilder';
@@ -18,7 +18,8 @@ import { clearSupportSelection } from '../../interaction/shared/selection/select
 import { canResolveSupportPlacementBindingFromModifierState, getSupportPlacementModifierState, isSupportPlacementBindingSatisfiedByModifierState } from '../../interaction/shared/placement/hotkeys/supportPlacementHotkeyResolver';
 import { usePlacementSnappingSession } from '../../interaction/shared/placement/snapping/usePlacementSnappingSession';
 import { buildKickstandPathSnapTargets, buildPrimarySnapTargetIndex, ALL_SNAP_TYPES, buildSupportPathSnapTargets } from '../../interaction/shared/placement/snapping/supportPathTargets';
-import { cascadeExtras, getSupportTypeDescriptor, LEAF_SPROUT_HOST_TYPES, parseSegmentSelectionId, resolveSupportTypeIdOf, type SupportCollectionKey } from '../../supportTypeRegistry';
+import { cascadeExtras, parseSegmentSelectionId, resolveSupportTypeIdOf } from '../../supportTypeRegistry';
+import { resolveSproutAnchor, sproutHostOf } from './leafSproutAnchor';
 import { LEAF_PLACEMENT_OWNER } from '../../interaction/shared/placement/hotkeys/supportPlacementRouting';
 import { projectPointToSnapTargetPath, projectRayToSnapTargetPath, selectNearestPathTarget } from '../../interaction/shared/placement/snapping/pathProjection';
 import { isSupportEditInteractionActive } from '../../interaction/gizmoInteractionLock';
@@ -522,72 +523,27 @@ export function LeafPlacementController({ activeModelId }: LeafPlacementControll
 
                 leafPlacementStore.updateFanningTip(null, null, activeModelId ?? undefined);
 
-                const clickPos = snapTarget.snappedPos;
+                // Reuse a knot or joint only on the support the click landed
+                // on: a neighbouring stem's knot that happens to sit closer
+                // must not take the fan.
+                const anchor = resolveSproutAnchor(
+                    snapTarget.snappedPos,
+                    sproutHostOf(supportState, snapTarget.targetId),
+                    Object.values(supportState.knots),
+                );
 
-                const getDistance = (a: Vec3, b: Vec3) => {
-                    const dx = a.x - b.x;
-                    const dy = a.y - b.y;
-                    const dz = a.z - b.z;
-                    return Math.sqrt(dx * dx + dy * dy + dz * dz);
-                };
-
-                // Search knots
-                let closestKnot: Knot | null = null;
-                let minKnotDist = Infinity;
-                for (const knot of Object.values(supportState.knots)) {
-                    const dist = getDistance(clickPos, knot.pos);
-                    if (dist < minKnotDist) {
-                        minKnotDist = dist;
-                        closestKnot = knot;
-                    }
-                }
-
-                if (closestKnot && minKnotDist < 3.0) {
-                    leafPlacementStore.setJunctionHub(closestKnot.id, false);
+                if (anchor.kind === 'knot') {
+                    leafPlacementStore.setJunctionHub(anchor.knot.id, false);
                     leafPlacementStore.setStage('awaitingSproutTip');
                 } else {
-                    // Search joints
-                    let closestJoint: Joint | null = null;
-                    let closestJointSeg: Segment | null = null;
-                    let minJointDist = Infinity;
-                    let isBottom = false;
-
-                    /**
-                     * The types whose real segments may host a sprout knot.
-                     *
-                     * A brace hosts a kickstand on its selectable span, but it
-                     * carries no segments for this walk, so the registry keeps
-                     * it out of the leaf set.
-                     */
-                    const leafSproutHosts = LEAF_SPROUT_HOST_TYPES;
-
-                    for (const typeId of leafSproutHosts) {
-                        const key = getSupportTypeDescriptor(typeId).location.key as SupportCollectionKey;
-                        const collection = supportState[key] as unknown as Record<string, { segments?: Segment[] }>;
-
-                        for (const entity of Object.values(collection ?? {})) {
-                            for (const seg of entity.segments ?? []) {
-                                for (const [joint, bottom] of [[seg.bottomJoint, true], [seg.topJoint, false]] as const) {
-                                    if (!joint) continue;
-                                    const dist = getDistance(clickPos, joint.pos);
-                                    if (dist >= minJointDist) continue;
-                                    minJointDist = dist;
-                                    closestJoint = joint;
-                                    closestJointSeg = seg;
-                                    isBottom = bottom;
-                                }
-                            }
-                        }
-                    }
-
-                    if (closestJoint && minJointDist < 3.0) {
+                    if (anchor.kind === 'joint') {
                         const newKnotId = uuidv4();
                         const newKnot: Knot = {
                             id: newKnotId,
-                            parentShaftId: closestJointSeg!.id,
-                            t: isBottom ? 0.0 : 1.0,
-                            pos: closestJoint.pos,
-                            diameter: closestJoint.diameter,
+                            parentShaftId: anchor.segment.id,
+                            t: anchor.isBottom ? 0.0 : 1.0,
+                            pos: anchor.joint.pos,
+                            diameter: anchor.joint.diameter,
                         };
                         addKnot(newKnot);
                         leafPlacementStore.setJunctionHub(newKnotId, true);
