@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildFixtures } from '../fixtures';
+import { buildFixtures, LIFT_MM, prismXZ, signedVolume } from '../fixtures';
 import { rasterizeSoup, type LayerStack } from '../layerStack';
 import {
     HOLD_LEVELS, normalizePeelSupportParams, styleContactMm, SUPPORT_STYLES, tipCapacity, type PeelSupportParams,
@@ -79,6 +79,71 @@ test('P6: a lopsided pull gets tips under its far side', () => {
     assert.ok(p.stats.tipsBySource.P6 > 0);
     assert.equal(report.counts.f, 0);
     assert.ok(report.minBalanceMargin!.value >= 1);
+});
+
+/** A 16 mm wide, 3 mm thick slab, 14 mm long, tilted 40° about X, lowest edge at z 5: mirror-symmetric in x. */
+function tiltedSlab(): Float32Array {
+    const a = (40 * Math.PI) / 180, z = LIFT_MM, len = 14, th = 3;
+    const profile: [number, number][] = [
+        [0, z], [len * Math.cos(a), z + len * Math.sin(a)],
+        [len * Math.cos(a) - th * Math.sin(a), z + len * Math.sin(a) + th * Math.cos(a)], [-th * Math.sin(a), z + th * Math.cos(a)],
+    ];
+    // Profile in the YZ plane extruded along X: build it in XZ, swap x and y, restore outward winding.
+    const p = prismXZ(profile, -8, 8).slice();
+    for (let i = 0; i < p.length; i += 3) [p[i], p[i + 1]] = [p[i + 1], p[i]];
+    if (signedVolume(p) < 0) {
+        for (let i = 0; i < p.length; i += 9) for (let j = 0; j < 3; j++) [p[i + 3 + j], p[i + 6 + j]] = [p[i + 6 + j], p[i + 3 + j]];
+    }
+    return p;
+}
+
+/**
+ * How unevenly the tips sit around each layer's pull: for 8 half-planes through the layer's area
+ * centroid, (share of the layer's area) ÷ (share of the attached tips' contact area); the worst
+ * half per layer, averaged over layers weighted by area (layers with ≥ 4 tips). 1 = tips spread
+ * like the pull; a side with half the pull and a tenth of the tips scores 5.
+ */
+function lopsidedness(tips: { x: number; y: number; z: number; d: number }[], s: LayerStack): number {
+    let wSum = 0, vSum = 0;
+    for (let k = 0; k < s.layerCount; k++) {
+        const top = s.zBaseMm + (k + 1) * s.layerHeightMm;
+        const att = tips.filter((t) => t.z <= top + 1e-6);
+        if (att.length < 4) continue;
+        const px: [number, number][] = [];
+        const r = s.runs[k];
+        for (let i = 0; i < r.length; i += 3) {
+            const y = s.originYMaxMm - (r[i] + 0.5) * s.pxMm;
+            for (let c = r[i + 1]; c < r[i + 2]; c++) px.push([s.originXMm + (c + 0.5) * s.pxMm, y]);
+        }
+        if (px.length === 0) continue;
+        const cx = px.reduce((n, q) => n + q[0], 0) / px.length, cy = px.reduce((n, q) => n + q[1], 0) / px.length;
+        const total = att.reduce((n, t) => n + t.d * t.d, 0);
+        let worst = 0;
+        for (let i = 0; i < 8; i++) {
+            const ux = Math.cos((i * Math.PI) / 4), uy = Math.sin((i * Math.PI) / 4);
+            const pull = px.filter((q) => (q[0] - cx) * ux + (q[1] - cy) * uy > 0).length / px.length;
+            if (pull < 0.15) continue;
+            const held = att.filter((t) => (t.x - cx) * ux + (t.y - cy) * uy > 0).reduce((n, t) => n + t.d * t.d, 0) / total;
+            worst = Math.max(worst, Math.min(20, pull / Math.max(held, 1e-9)));
+        }
+        wSum += px.length;
+        vSum += px.length * worst;
+    }
+    return vSum / wSum;
+}
+
+test('P6: balance tips go on both sides of a mirror-symmetric tilted part', () => {
+    const positions = tiltedSlab();
+    const stack = rasterizeSoup(positions, { pxMm: 0.1, layerHeightMm: 0.05 });
+    // The settings where the old one-step pick drifted to one side (lopsidedness 6–10).
+    for (const [holdLevel, style] of [['light', 'thick'], ['light', 'standard'], ['medium', 'standard']] as const) {
+        const p = normalizePeelSupportParams({ holdLevel, style });
+        const r = planPeelSupports({ positions, params: p, existingTips: [], placer: idealPlacer(), layerHeightMm: 0.05, stack });
+        const left = r.tips.filter((t) => t.x < -0.05).length, right = r.tips.filter((t) => t.x > 0.05).length;
+        const score = lopsidedness(r.tips, stack);
+        assert.ok(score < 3.5, `${holdLevel}/${style}: lopsidedness ${score.toFixed(2)} (left ${left}, right ${right})`);
+        assert.ok(Math.min(left, right) / Math.max(left, right) >= 0.7, `${holdLevel}/${style}: left ${left}, right ${right}`);
+    }
 });
 
 test('P7: a cap on a thin stem gets tips under the cap, above the neck', () => {

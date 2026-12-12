@@ -1570,7 +1570,13 @@ class Planner {
         return t;
     }
 
-    /** P6: the candidate that most lowers the peak utilisation. */
+    /**
+     * P6: among the candidates that take load off the tips already there (their peak utilisation
+     * drops), the one that brings the anchors' centre closest to where the pull acts. Ranking by
+     * "lowest peak utilisation including the new tip" instead drifts to one side: a tip placed where
+     * the pull is worst carries the most itself, so that rule picks one beside it, which moves the
+     * anchors' centre further sideways, and the next pick lands on the same side again.
+     */
     private addBalance(k: number, body: number, ld: { F: number; x: number; y: number }, tips: PlanTip[], plates: number[], sums: AnchorSums, uNow: number): boolean {
         const pool = this.pool(k, body);
         if (pool.length === 0) return false;
@@ -1585,20 +1591,19 @@ class Planner {
             const ca = this.candidates[a], cb = this.candidates[b];
             return ((ca.x - ld.x) ** 2 + (ca.y - ld.y) ** 2) - ((cb.x - ld.x) ** 2 + (cb.y - ld.y) ** 2) || a - b;
         }).slice(0, 100);
-        const shortlist = [...new Set([...byProj, ...byLoad])].sort((a, b) => a - b);
+        const shortlist = [...new Set([...byProj, ...byLoad])];
         const a = contactArea(this.dRun);
-        const scored = shortlist.map((ci) => {
+        const scored: { ci: number; offset: number }[] = [];
+        for (const ci of shortlist) {
             const c = this.candidates[ci];
             const s2: AnchorSums = { ...sums };
             addAnchor(s2, a, c.x, c.y, tipInertia(a));
             const f = stressField(s2, ld.F, ld.x, ld.y)!;
-            return { ci, u: this.maxU(f, tips, plates, { x: c.x, y: c.y, d: this.dRun }).u };
-        });
-        scored.sort((p, q) => p.u - q.u || p.ci - q.ci);
-        for (const e of scored) {
-            if (e.u >= uNow - 1e-6) break;
-            if (this.placeCandidate(e.ci, 'P6')) return true;
+            if (this.maxU(f, tips, plates).u >= uNow - 1e-6) continue;
+            scored.push({ ci, offset: Math.hypot(ld.x - f.cx, ld.y - f.cy) });
         }
+        scored.sort((p, q) => p.offset - q.offset || p.ci - q.ci);
+        for (const e of scored) if (this.placeCandidate(e.ci, 'P6')) return true;
         return false;
     }
 
