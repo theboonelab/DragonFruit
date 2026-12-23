@@ -11,13 +11,14 @@
  */
 import { colOfX, layerMidZ, layerOfZ, rowOfY, type LayerStack } from '../layerStack';
 import {
-    coverageRadius, peelPressure, STYLE_MATCH_TOLERANCE_MM, STYLE_SPECS, SUPPORT_STYLES, type PeelSupportParams,
+    coverageRadius, peelPressure, SPECK_ISLAND_MAX_MM2, STYLE_MATCH_TOLERANCE_MM, STYLE_SPECS, SUPPORT_STYLES, type PeelSupportParams,
 } from '../params';
 import { balance, type BalancePlate } from './balance';
 import { MinHeap } from './heap';
 import { buildLayerGaps, type LayerGaps } from './holes';
 import { downFacingRecords, meshMinima } from './mesh';
 import { computePlateContact, type PlateContact } from './plate';
+import { nextLayerJoins } from './specks';
 
 export { computePlateContact, type PlateContact } from './plate';
 
@@ -41,6 +42,8 @@ export type CheckerRule = 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'i' | 'j';
 export interface CheckerViolation { rule: CheckerRule; layerFrom: number; layerTo: number; layer: number; z: number; x: number; y: number; body: number; value?: number; pixels?: number; text: string }
 export interface CheckerMargin { value: number; layer: number; z: number }
 export interface CheckerLayerRow { layer: number; z: number; forceN: number; capacityMargin: number; balanceMargin: number; neckMargin: number }
+/** A speck (an island too small to matter that joins the part in the next layer) or a sub-pixel low point that does. */
+export interface CheckerSpeck { layer: number; z: number; x: number; y: number; areaMm2: number; text: string }
 export interface SuctionCup { firstLayer: number; lastLayer: number; zFrom: number; zTo: number; maxAreaMm2: number; x: number; y: number; text: string }
 export interface CheckerReport {
     ok: boolean;
@@ -56,6 +59,8 @@ export interface CheckerReport {
     minNeckMargin: CheckerMargin | null;
     perLayer: CheckerLayerRow[];
     suctionCups: SuctionCup[];
+    /** Untipped specks: a note, does not affect `ok`, `violations` or `counts`. */
+    specks: CheckerSpeck[];
     peakForceN: number;
     peakForceLayer: number;
     /** Plate contact total (= plateContact.totalMm2). */
@@ -68,8 +73,8 @@ export interface CheckerReport {
 }
 
 const RULES: CheckerRule[] = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'i', 'j'];
-/** Rule (i): stretches smaller than this in all are specks and not listed (mm²). */
-const SPECK_MM2 = 0.2;
+/** Rule (i): stretches smaller than this in all are not listed (mm²); not the island speck limit SPECK_ISLAND_MAX_MM2. */
+const SPREAD_SPECK_MM2 = 0.2;
 /** Rule (j): a support may touch the part this close to its own contact (mm). */
 const CONTACT_ZONE_MM = 0.6;
 /** Grid margin around every dense array, so 5×5 neighbourhoods never leave it. */
@@ -217,8 +222,11 @@ export function runChecker(input: CheckerInput): CheckerReport {
         tips.push(st);
     }
     const tipsByZ = tips.map((_, i) => i).sort((a, b) => tips[a].tip.z - tips[b].tip.z || a - b);
+    const specks: CheckerSpeck[] = [];
 
     // ── Rule (a), sub-pixel minima ─────────────────────────────────────────
+    /** Per layer k + 1, which of its runs belong to a region with a parent. */
+    const parentedNext = new Map<number, Uint8Array>();
     for (const v of meshMinima(input.positions)) {
         const k = layerOfZ(s, v.z);
         const c = colOfX(s, v.x), r = rowOfY(s, v.y);
@@ -228,6 +236,15 @@ export function runChecker(input: CheckerInput): CheckerReport {
         }
         if (solid) continue;
         const held = tips.some((t) => Math.hypot(t.tip.x - v.x, t.tip.y - v.y, t.tip.z - v.z) <= 0.3);
+        if (minimumJoinsNext(k, c, r)) {
+            if (!held) {
+                specks.push({
+                    layer: k, z: zmid(k), x: v.x, y: v.y, areaMm2: 0,
+                    text: `${tag(k)}: low point at x ${f1(v.x)}, y ${f1(v.y)} is smaller than a pixel and joins the part in the next layer`,
+                });
+            }
+            continue;
+        }
         if (held) continue;
         violations.push({
             rule: 'a', layerFrom: k, layerTo: k, layer: k, z: zmid(k), x: v.x, y: v.y, body: -1,
@@ -460,12 +477,20 @@ export function runChecker(input: CheckerInput): CheckerReport {
             active.push(ti);
             tipCell[ti] = gyOf(t.tip.y) * GW + gxOf(t.tip.x);
         }
+        const speckHere = speckRegions(k, runs, rows, runRegion, regBase, regCount);
 
         // (a) Islands.
         for (let g = regBase; g < regBase + regCount; g++) {
             if (!regIsland[g] || regionHasTip.has(g)) continue;
-            if (islandHasNearTip(g)) continue;
             const x = regSx[g] / regN[g], y = regSy[g] / regN[g];
+            if (speckHere.has(g)) {
+                specks.push({
+                    layer: k, z, x, y, areaMm2: regN[g] * pa,
+                    text: `${tag(k)}: speck of ${(regN[g] * pa).toFixed(2)} mm² at x ${f1(x)}, y ${f1(y)} starts in mid-air and joins the part in the next layer`,
+                });
+                continue;
+            }
+            if (islandHasNearTip(g)) continue;
             violations.push({
                 rule: 'a', layerFrom: k, layerTo: k, layer: k, z, x, y, body: find(g),
                 text: `${tag(k)}: island of ${(regN[g] * pa).toFixed(1)} mm² at x ${f1(x)}, y ${f1(y)} starts in mid-air with no tip`,
@@ -656,6 +681,7 @@ export function runChecker(input: CheckerInput): CheckerReport {
                 }
 
                 // (d) Coverage.
+                if (speckHere.has(region)) continue;
                 if (!gridLayer) { buildGrid(k); gridLayer = true; }
                 let count = 0, worstDist = -1, worstQ = q0, worstLimit = 0;
                 let cached = -1;
@@ -692,7 +718,9 @@ export function runChecker(input: CheckerInput): CheckerReport {
         const nearTips = new Map<number, number[]>();
         for (const q of underside) {
             const c = q % W, r = Math.floor(q / W);
-            const root = find(runRegion[findRun(runs, c, r)]);
+            const region = runRegion[findRun(runs, c, r)];
+            if (speckHere.has(region)) continue;
+            const root = find(region);
             let list = nearTips.get(root);
             if (!list) {
                 list = bodyTips[root].filter((ti) => surfZ[q] - tips[ti].tip.z <= spreadMax + 2 * h + px);
@@ -784,6 +812,8 @@ export function runChecker(input: CheckerInput): CheckerReport {
             const Fd = sf * F;
             const lx = (sx + fv * v.sx) / weight, ly = (sy + fv * v.sy) / weight;
             layerForce += F;
+            // A speck's body is the speck alone: its pull counts, its margins do not.
+            if (speckHere.has(root)) continue;
 
             const held = bodyCap[root] + green * pa * bodyPlateN[root];
             const cap = held / Fd;
@@ -870,8 +900,8 @@ export function runChecker(input: CheckerInput): CheckerReport {
 
     violations.sort((a, b) => a.layerFrom - b.layerFrom || (a.rule < b.rule ? -1 : a.rule > b.rule ? 1 : 0)
         || a.body - b.body || a.x - b.x || a.y - b.y);
-    // A speck (a pixel or a few in all) needs no spread; whether it hangs in mid-air is rule (a).
-    const uneven = violations.filter((v) => v.rule === 'i' && (v.pixels ?? 0) * pa >= SPECK_MM2);
+    // A small stretch (a pixel or a few in all) needs no spread; whether it hangs in mid-air is rule (a).
+    const uneven = violations.filter((v) => v.rule === 'i' && (v.pixels ?? 0) * pa >= SPREAD_SPECK_MM2);
     const counts = { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, i: 0, j: 0 } as Record<CheckerRule, number>;
     const problems = violations.filter((v) => v.rule !== 'i');
     for (const v of [...problems, ...uneven]) counts[v.rule]++;
@@ -890,6 +920,7 @@ export function runChecker(input: CheckerInput): CheckerReport {
         minNeckMargin: minNeck,
         perLayer,
         suctionCups,
+        specks: specks.sort((a, b) => a.layer - b.layer || a.x - b.x || a.y - b.y),
         peakForceN: peakForce,
         peakForceLayer: peakLayer,
         plateContactAreaMm2: plate.totalMm2,
@@ -901,6 +932,48 @@ export function runChecker(input: CheckerInput): CheckerReport {
     };
 
     // ── Helpers over the sweep's state ─────────────────────────────────────
+
+    /**
+     * Specks of layer k: island regions of at most SPECK_ISLAND_MAX_MM2 whose body at layer k + 1
+     * holds another layer-k region with a parent or a grounded tip. Global region ids.
+     */
+    function speckRegions(k: number, runs: Int32Array, rows: Int32Array, runRegion: Int32Array, regBase: number, regCount: number): Set<number> {
+        const out = new Set<number>();
+        if (k + 1 >= L) return out;
+        const cand: number[] = [];
+        for (let g = regBase; g < regBase + regCount; g++) {
+            if (regIsland[g] && regN[g] * pa <= SPECK_ISLAND_MAX_MM2 + 1e-9) cand.push(g);
+        }
+        if (cand.length === 0) return out;
+        const old = new Uint8Array(regCount);
+        for (let g = regBase; g < regBase + regCount; g++) old[g - regBase] = regParents[g].length > 0 || regTipCap[g] > 0 ? 1 : 0;
+        const groupOf = runRegion.map((g) => g - regBase);
+        const next = s.runs[k + 1];
+        const { joinsOld } = nextLayerJoins(runs, rows, groupOf, regCount, old, next, rowIndex(next, H), H);
+        for (const g of cand) if (joinsOld[g - regBase]) out.add(g);
+        return out;
+    }
+
+    /** Rule (a): does a solid pixel within Chebyshev 1 of (col, row) at layer k + 1 belong to a region with a parent? */
+    function minimumJoinsNext(k: number, col: number, row: number): boolean {
+        if (k + 1 >= L) return false;
+        const next = s.runs[k + 1];
+        let parented = parentedNext.get(k);
+        if (!parented) {
+            const runs = s.runs[k];
+            const ids = new Int32Array(runs.length / 3).map((_, i) => i);
+            const none = new Uint8Array(ids.length);
+            parented = nextLayerJoins(runs, rowIndex(runs, H), ids, ids.length, none, next, rowIndex(next, H), H).parented;
+            parentedNext.set(k, parented);
+        }
+        for (let r = row - 1; r <= row + 1; r++) {
+            for (let c = col - 1; c <= col + 1; c++) {
+                const j = findRun(next, c, r);
+                if (j >= 0 && parented[j]) return true;
+            }
+        }
+        return false;
+    }
 
     /** Rule (i): is a solid pixel of layer 0 within `reach` mm (3D) of the point `up` mm above it? */
     function plateWithin(col: number, row: number, up: number, reach: number): boolean {
@@ -1157,6 +1230,10 @@ export function checkerSummary(report: CheckerReport): string {
     if (report.uneven.length > 0) {
         const worst = report.uneven.reduce((m, v) => ((v.value ?? 0) > (m.value ?? 0) ? v : m));
         lines.push(`Uneven spread (warning) in ${report.uneven.length} ${report.uneven.length === 1 ? 'place' : 'places'}; worst: ${worst.text}`);
+    }
+    if (report.specks.length > 0) {
+        const largest = Math.max(...report.specks.map((x) => x.areaMm2));
+        lines.push(`Specks (note) in ${report.specks.length} ${report.specks.length === 1 ? 'place' : 'places'}: up to ${largest.toFixed(2)} mm² start in mid-air and join the part in the next layer; too small to matter`);
     }
     for (const c of report.suctionCups) lines.push(c.text);
     if (report.counts.g > 0) lines.push(countLine(report, 'g'));

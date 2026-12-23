@@ -17,7 +17,7 @@ import {
     colOfX, distanceToLayer, layerMidZ, layerOfZ, paintLayer, pixelCenterX, pixelCenterY, rasterizeSoup, rowOfY,
     type LayerStack,
 } from './layerStack';
-import { bodyAt, buildLayerGraph, regionAtPixel, type LayerGraph } from './layerGraph';
+import { bodyAt, buildLayerGraph, regionAtPixel, smallStarts, type LayerGraph, type SmallStart } from './layerGraph';
 import { meshMinima, rasterizeDownFacing, type MeshMinimum, type SurfaceRaster } from './surfaceRaster';
 import {
     contactArea, coverageRadius, finerStyle, nearestStyle, peelPressure, safetyFactorOf, spreadReach, styleContactMm, tipCapacity, tipStrength,
@@ -226,6 +226,8 @@ class Planner {
     g!: LayerGraph;
     surf!: SurfaceRaster;
     minima: MeshMinimum[] = [];
+    /** Speck candidates (DEFINITIONS.md "Regions, parents, bodies") by region id. */
+    private small = new Map<number, SmallStart>();
 
     tips: PlanTip[] = [];
     tipsAtLayer = new Map<number, PlanTip[]>();
@@ -234,6 +236,8 @@ class Planner {
     private failed = new Map<string, Array<[number, number, number]>>();
     unsat: Unsatisfiable[] = [];
     private unsatKeys = new Set<string>();
+    /** The speck candidate an entry of `unsat` is about; whether it is a speck depends on the final tips. */
+    private unsatSmall = new Map<Unsatisfiable, number>();
     candidates: Candidate[] = [];
     private candCells = new Map<string, number[]>();
     stats: PeelPlanStats;
@@ -289,6 +293,7 @@ class Planner {
         }
         const t1 = performance.now();
         this.g = buildLayerGraph(s);
+        this.small = smallStarts(this.g);
         this.surf = rasterizeDownFacing(this.positions, s, p.maxCandidateAngleDeg);
         this.minima = meshMinima(this.positions);
         for (const hole of this.g.holes) {
@@ -318,7 +323,7 @@ class Planner {
     }
 
     result(): PeelPlanResult {
-        return { tips: this.tips, unsatisfiable: this.unsat, stats: this.stats, stack: this.stack };
+        return { tips: this.tips, unsatisfiable: this.unsat.filter((u) => !this.isSpeck(this.unsatSmall.get(u))), stats: this.stats, stack: this.stack };
     }
 
     /** Re-run the spread and force passes after a read-back; returns tips added. */
@@ -478,10 +483,34 @@ class Planner {
         });
     }
 
-    private recordUnsat(key: string, u: Unsatisfiable): void {
-        if (this.unsatKeys.has(key)) return;
-        this.unsatKeys.add(key);
+    /** A small start that joins, one layer up, older material or an island a grounded tip holds. */
+    private isSpeck(region: number | undefined): boolean {
+        const start = region === undefined ? undefined : this.small.get(region);
+        if (!start) return false;
+        const here = this.tipsAtLayer.get(this.g.regions[region!].layer) ?? [];
+        return start.old || here.some((t) => t.grounded && start.islands.includes(t.region));
+    }
+
+    /** A sub-pixel minimum at layer k whose pixel touches, at layer k + 1, a region with a parent: a speck. */
+    private minimumIsSpeck(m: MeshMinimum, k: number): boolean {
+        if (k + 1 >= this.stack.layerCount) return false;
+        const c = colOfX(this.stack, m.x), r = rowOfY(this.stack, m.y);
+        for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+            const id = regionAtPixel(this.g, k + 1, c + dc, r + dr);
+            if (id >= 0 && this.g.regions[id].parents.length > 0) return true;
+        }
+        return false;
+    }
+
+    /** `body` = the body (or island region) the entry is about; result() drops the entries about specks. */
+    private recordUnsat(key: string, u: Unsatisfiable, body = -1): void {
+        // A merged body may keep a small start's id in later layers: its own key, or it would be taken for a repeat.
+        const small = this.small.has(body) && this.g.regions[body].layer === u.layer;
+        const k = small ? `small:${key}` : key;
+        if (this.unsatKeys.has(k)) return;
+        this.unsatKeys.add(k);
         this.unsat.push(u);
+        if (small) this.unsatSmall.set(u, body);
     }
 
     // ── Geometric walk (P1–P4) ───────────────────────────────────────────
@@ -831,7 +860,7 @@ class Planner {
             if (solid) continue;
             if (this.tips.some((t) => (t.x - m.x) ** 2 + (t.y - m.y) ** 2 + (t.z - m.z) ** 2 <= 0.09)) continue;
             // A sub-pixel point is narrower than any tip: the next finer style (overview §3).
-            if (!this.placeMinimum(m, k, finerStyle(this.runStyle) ?? this.runStyle)) {
+            if (!this.placeMinimum(m, k, finerStyle(this.runStyle) ?? this.runStyle) && !this.minimumIsSpeck(m, k)) {
                 this.recordUnsat(`a:min:${m.x},${m.y},${m.z}`, {
                     rule: 'a', layer: k, z: m.z, x: m.x, y: m.y, text: `Layer ${k}: no column can reach a downward point`,
                 });
@@ -882,7 +911,7 @@ class Planner {
                 return (x - cx) ** 2 + (y - cy) ** 2;
             });
             for (const q of order.slice(0, 16)) if (this.placeAtPixel(k, q, 'P2')) return;
-            this.islandUnsat(k, pixels);
+            this.islandUnsat(k, patch.region, pixels);
             return;
         }
 
@@ -901,16 +930,16 @@ class Planner {
             for (const q of this.byPreference(pixels, (q) => -depth[at.get(q)!]).slice(0, 32)) {
                 if (this.placeAtPixel(k, q, 'P2')) return;
             }
-            this.islandUnsat(k, pixels);
+            this.islandUnsat(k, patch.region, pixels);
         }
     }
 
-    private islandUnsat(k: number, pixels: number[]): void {
+    private islandUnsat(k: number, region: number, pixels: number[]): void {
         const [x, y] = this.centroid(pixels);
         this.recordUnsat(`a:${k}:${pixels[0]}`, {
             rule: 'a', layer: k, z: layerMidZ(this.stack, k), x, y,
             text: `Layer ${k}: a part starts in thin air where no column can reach it`,
-        });
+        }, region);
     }
 
     private tipsCoverPatch(k: number, pixels: number[]): boolean {
@@ -1265,7 +1294,7 @@ class Planner {
                 this.recordUnsat(`d:${body}`, {
                     rule: 'd', layer: k, z: zk, x: xy[bi][0], y: xy[bi][1],
                     text: `Layer ${k}: an underside no column can reach stays uncovered`,
-                });
+                }, body);
             }
         }
     }
@@ -1556,7 +1585,7 @@ class Planner {
             this.recordUnsat(`e:${body}`, {
                 rule: 'e', layer: k, z, x: ld.x, y: ld.y, shortfallN: short,
                 text: `Layer ${k} (z ${z.toFixed(2)} mm): the tips cannot hold the pull — short by ${short < 0.1 ? short.toFixed(3) : short.toFixed(2)} N; reorient the part`,
-            });
+            }, body);
             break;
         }
 
@@ -1571,7 +1600,7 @@ class Planner {
                 this.recordUnsat(`f:${body}`, {
                     rule: 'f', layer: k, z, x: ld.x, y: ld.y,
                     text: `Layer ${k} (z ${z.toFixed(2)} mm): nothing can hold this part and no tip can be added under it; reorient the part`,
-                });
+                }, body);
                 break;
             }
             const { u, tip } = this.maxU(f, tips, plates);
@@ -1581,7 +1610,7 @@ class Planner {
             this.recordUnsat(`f:${body}`, {
                 rule: 'f', layer: k, z, x: ld.x, y: ld.y,
                 text: `Layer ${k} (z ${z.toFixed(2)} mm): the pull is lopsided and no tip can be added under it; reorient the part`,
-            });
+            }, body);
             break;
         }
 

@@ -88,10 +88,13 @@ export function downFacingRecords(positions: Float32Array, s: LayerStack): Surfa
 
 export interface MeshMinimum { x: number; y: number; z: number }
 
-/** Vertices (welded at 1e-4 mm) lower than every edge-neighbour by more than 1e-4 mm, sorted by z, x, y. */
+/**
+ * Vertices (welded at 1e-4 mm) lower than every edge-neighbour by more than 1e-4 mm, sorted by z, x, y;
+ * without dimple floors (the summed face normals around the vertex point up: solid below).
+ */
 export function meshMinima(positions: Float32Array): MeshMinimum[] {
     const ids = new Map<string, number>();
-    const vx: number[] = [], vy: number[] = [], vz: number[] = [], nbrMin: number[] = [];
+    const vx: number[] = [], vy: number[] = [], vz: number[] = [], nbrMin: number[] = [], upSum: number[] = [];
     const tri = [0, 0, 0];
     for (let o = 0; o + 8 < positions.length; o += 9) {
         for (let j = 0; j < 3; j++) {
@@ -101,7 +104,7 @@ export function meshMinima(positions: Float32Array): MeshMinimum[] {
             if (id === undefined) {
                 id = vx.length;
                 ids.set(key, id);
-                vx.push(x); vy.push(y); vz.push(z); nbrMin.push(Infinity);
+                vx.push(x); vy.push(y); vz.push(z); nbrMin.push(Infinity); upSum.push(0);
             }
             tri[j] = id;
         }
@@ -111,10 +114,16 @@ export function meshMinima(positions: Float32Array): MeshMinimum[] {
             if (vz[b] < nbrMin[a]) nbrMin[a] = vz[b];
             if (vz[a] < nbrMin[b]) nbrMin[b] = vz[a];
         }
+        // z of (v1 − v0) × (v2 − v0), not normalised: each face weighs by its area.
+        const nz = (positions[o + 3] - positions[o]) * (positions[o + 7] - positions[o + 1])
+            - (positions[o + 4] - positions[o + 1]) * (positions[o + 6] - positions[o]);
+        upSum[tri[0]] += nz;
+        if (tri[1] !== tri[0]) upSum[tri[1]] += nz;
+        if (tri[2] !== tri[0] && tri[2] !== tri[1]) upSum[tri[2]] += nz;
     }
     const out: MeshMinimum[] = [];
     for (let i = 0; i < vx.length; i++) {
-        if (nbrMin[i] !== Infinity && vz[i] < nbrMin[i] - 1e-4) out.push({ x: vx[i], y: vy[i], z: vz[i] });
+        if (nbrMin[i] !== Infinity && vz[i] < nbrMin[i] - 1e-4 && upSum[i] <= 0) out.push({ x: vx[i], y: vy[i], z: vz[i] });
     }
     out.sort((a, b) => a.z - b.z || a.x - b.x || a.y - b.y);
     return out;

@@ -38,6 +38,8 @@ export const STYLE_MATCH_TOLERANCE_MM = 0.02;
 /** Overview §5: 10 mm² of layer per 0.4 mm tip at 4 mm/s lift; other sizes scale by contact area. */
 export const REFERENCE_TIP_MM = 0.4;
 export const REFERENCE_HOLD_AREA_MM2 = 10;
+/** Speck: an island up to this area (mm²) that joins an older body in the next layer (DEFINITIONS.md "Regions, parents, bodies"). */
+export const SPECK_ISLAND_MAX_MM2 = 0.1;
 
 /** Default support strength of a style: `10 mm² × (d_style / 0.4)²` (3.6 / 5.625 / 11.025). */
 export function defaultTipHoldArea(style: SupportStyle): number {

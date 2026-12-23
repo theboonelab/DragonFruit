@@ -424,7 +424,7 @@ export function PeelSupportSection({
                     </pre>
                     <div className="flex gap-1.5">
                         <Button onClick={() => setShowDetails(!showDetails)} variant="secondary" size="auto" className="flex-1 !h-6 text-[10px]">
-                            {showDetails ? 'Hide problems' : `Problems (${report.violations.length})${report.uneven.length > 0 ? `, warnings (${report.uneven.length})` : ''}`}
+                            {showDetails ? 'Hide problems' : `Problems (${report.violations.length})${report.uneven.length > 0 ? `, warnings (${report.uneven.length})` : ''}${report.specks.length > 0 ? `, notes (${report.specks.length})` : ''}`}
                         </Button>
                         <Button
                             onClick={() => { void navigator.clipboard?.writeText(`${reportText(outcome)}\n\n${reportToJson(report)}`); }}
@@ -439,6 +439,9 @@ export function PeelSupportSection({
                         <ul className="text-[10px] space-y-0.5 max-h-48 overflow-auto" style={{ color: 'var(--text-muted)' }}>
                             {[...report.violations, ...report.uneven].slice(0, 200).map((v, i) => (
                                 <li key={i}>({v.rule}) {v.text}</li>
+                            ))}
+                            {report.specks.slice(0, 200).map((sp, i) => (
+                                <li key={`note-${i}`}>(note) {sp.text}</li>
                             ))}
                         </ul>
                     )}

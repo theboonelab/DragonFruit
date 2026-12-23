@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildFixtures, LIFT_MM, prismXZ, signedVolume } from '../fixtures';
-import { rasterizeSoup, type LayerStack } from '../layerStack';
+import { buildFixtures, concatSoups, lathe, LIFT_MM, prismXZ, signedVolume } from '../fixtures';
+import { layerOfZ, rasterizeSoup, type LayerStack } from '../layerStack';
 import {
     HOLD_LEVELS, normalizePeelSupportParams, styleContactMm, SUPPORT_STYLES, tipCapacity, type PeelSupportParams,
 } from '../params';
@@ -220,4 +220,71 @@ test('tips step up one style (standard → thick) when the planner runs out of p
     assert.ok(p.tips.some((t) => t.d === styleContactMm('thick') && t.style === 'thick'));
     assert.ok(p.tips.every((t) => t.d <= styleContactMm('thick')), 'nothing above thick');
     assert.ok(p.tips.filter((t) => t.source === 'existing').length === 0);
+});
+
+/** A 5 mm block with a 0.2 × 0.2 mm speck beside it at z 8.01 that joins the block one layer up. */
+const speckBlock = concatSoups(
+    prismXZ([[0, 5], [5, 5], [5, 10], [0, 10]], -2, 2),
+    prismXZ([[5.25, 8.01], [5.45, 8.01], [5.45, 8.5], [4.8, 8.5], [4.8, 8.06], [5.25, 8.06]], -0.1, 0.1),
+);
+const planOf = (positions: Float32Array, placer: TipPlacer, stack = rasterizeSoup(positions, { pxMm: 0.1, layerHeightMm: 0.05 })) => {
+    const result = planPeelSupports({ positions, params, existingTips: [], placer, layerHeightMm: stack.layerHeightMm, stack });
+    const report = runChecker({
+        positions, stack, params, unsatisfiable: result.unsatisfiable,
+        tips: result.tips.map((t) => ({ id: t.id, x: t.x, y: t.y, z: t.z, contactDiameterMm: t.d, grounded: t.grounded })),
+    });
+    return { plan: result, report, stack };
+};
+const refusing = (refuse: (req: { x: number; y: number; z: number }) => boolean): TipPlacer => ({
+    place: (req) => (refuse(req) ? null : { x: req.x, y: req.y, z: req.z, diameterMm: req.diameterMm, grounded: true }),
+    upgrade: (_t, _s, d) => d,
+});
+
+test('speck: still tipped when a column reaches it; when none does, no "cannot be made safe" for it', () => {
+    const ideal = planOf(speckBlock, idealPlacer());
+    assert.ok(ideal.plan.tips.some((t) => t.source === 'P2' && Math.hypot(t.x - 5.35, t.y, t.z - 8.01) <= 0.15), 'tip on the speck');
+    assert.equal(ideal.report.ok, true);
+    assert.equal(ideal.report.specks.length, 0);
+    const refused = planOf(speckBlock, refusing((req) => req.x > 5.2 && req.z < 8.05));
+    const k = layerOfZ(refused.stack, 8.03);
+    assert.ok(!refused.plan.tips.some((t) => t.x > 5.2 && t.z < 8.05));
+    assert.deepEqual(refused.plan.unsatisfiable.filter((u) => u.layer === k && 'adef'.includes(u.rule)), []);
+    assert.equal(refused.report.ok, true, refused.report.violations.map((v) => v.text).join('\n'));
+    assert.equal(refused.report.specks.length, 1);
+});
+
+test('speck: the body it joins keeps its failures even when it takes the speck region\'s id', () => {
+    // Layer 0: P (col 20). Layer 1: q over P, speck r (cols 10–11). Layer 2: three pixels touching only r, and a
+    // run joining r to q last, so the merged body's root is r's id (union by size).
+    const stack: LayerStack = {
+        pxMm: 0.1, layerHeightMm: 0.25, zBaseMm: 5, originXMm: 0, originYMaxMm: 0.7, width: 30, height: 7,
+        layerCount: 4, onPlate: false,
+        runs: [[3, 20, 21], [3, 10, 12, 3, 20, 21], [2, 9, 10, 2, 12, 13, 4, 9, 10, 4, 12, 21], [3, 9, 21]].map((r) => Int32Array.from(r)),
+    };
+    const { plan: p } = planOf(new Float32Array(0), { place: () => null }, stack);
+    assert.deepEqual(p.unsatisfiable.filter((u) => u.layer === 1 && 'adef'.includes(u.rule)), []);
+    assert.ok(p.unsatisfiable.some((u) => u.layer === 2 && u.rule === 'e'), JSON.stringify(p.unsatisfiable));
+});
+
+test('speck: beside an island that gets a tip it is dropped, whichever is placed first; beside a refused one it is not', () => {
+    // Layer 1: A (cols 2–11, over layer 0), islands at cols 16–17 and 21–22, one body from layer 2, apart from A.
+    const stack: LayerStack = {
+        pxMm: 0.1, layerHeightMm: 0.25, zBaseMm: 5, originXMm: 0, originYMaxMm: 0.5, width: 30, height: 5, layerCount: 3, onPlate: false,
+        runs: [[2, 2, 12], [2, 2, 12, 2, 16, 18, 2, 21, 23], [2, 2, 12, 2, 16, 23]].map((r) => Int32Array.from(r)),
+    };
+    const starts = (refuse: (x: number) => boolean) => planOf(new Float32Array(0), refusing((req) => refuse(req.x)), stack)
+        .plan.unsatisfiable.filter((u) => u.layer === 1 && 'adef'.includes(u.rule) && u.x > 1.5);
+    assert.deepEqual(starts((x) => x > 1.5 && x < 1.9), [], 'the first one refused');
+    assert.deepEqual(starts((x) => x > 2.0), [], 'the second one refused');
+    assert.ok(starts((x) => x > 1.5).some((u) => u.rule === 'a'), 'both refused');
+});
+
+test('dimple floor: the lowest point of a pit in the top gets no tip and is not "cannot be made safe"', () => {
+    const dimpled = lathe([[0, 5], [3, 5], [3, 8], [2, 8], [0, 7.78]]);
+    const ideal = planOf(dimpled, idealPlacer());
+    assert.ok(ideal.plan.tips.every((t) => Math.hypot(t.x, t.y, t.z - 7.78) > 0.3));
+    const refused = planOf(dimpled, refusing((req) => req.z > 7));
+    assert.ok(!refused.plan.unsatisfiable.some((u) => u.rule === 'a'), JSON.stringify(refused.plan.unsatisfiable));
+    const spike = plan('spike', { place: () => null });
+    assert.ok(spike.plan.unsatisfiable.some((u) => u.rule === 'a' && /downward point/.test(u.text)));
 });

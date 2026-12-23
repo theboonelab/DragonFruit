@@ -196,6 +196,103 @@ test('overhang depth: equal D inherits the youngest material, and +∞ heals the
     assert.equal(ledgeAt(7).length, 0);
 });
 
+/** Body A on layers 0 and 1 (row 2, cols 2–11), held by two tips; `layers` from layer 1 up. */
+const besideA = (above: number[][], tips = [tip(0.35, 0.25, 5), tip(1.05, 0.25, 5)]) =>
+    runChecker({ positions: new Float32Array(0), stack: synthetic([[2, 2, 12], ...above]), tips, params });
+const islandsAt = (r: CheckerReport, k: number) => r.violations.filter((v) => v.rule === 'a' && v.layer === k);
+
+test('speck: a tiny island that joins the held body one layer up is a note, not a problem', () => {
+    const r = besideA([[2, 2, 12, 2, 14, 16], [2, 2, 17], [2, 2, 17]]);
+    assert.equal(r.ok, true, list(r));
+    for (const rule of ['a', 'd', 'e', 'f'] as CheckerRule[]) assert.ok(!has(r, rule), `rule ${rule}\n${list(r)}`);
+    assert.ok(r.minCapacityMargin!.value >= 1 && r.minBalanceMargin!.value >= 1, `${r.minCapacityMargin!.value} ${r.minBalanceMargin!.value}`);
+    assert.ok(r.perLayer[1].capacityMargin >= 1 && r.perLayer[1].balanceMargin >= 1);
+    assert.equal(r.specks.length, 1);
+    assert.equal(r.specks[0].layer, 1);
+    assert.ok(Math.abs(r.specks[0].areaMm2 - 0.02) < 1e-9);
+    assert.match(r.specks[0].text, /^Layer 1 \(z 5\.38 mm\): speck of 0\.02 mm² at x 1\.5, y 0\.3 starts in mid-air and joins the part in the next layer$/);
+    assert.match(checkerSummary(r), /\nSpecks \(note\) in 1 place: up to 0\.02 mm² start in mid-air and join the part in the next layer; too small to matter\n/);
+    // 10 pixels (0.1 mm²) is still a speck.
+    assert.equal(besideA([[2, 2, 12, 2, 14, 24], [2, 2, 25], [2, 2, 25]]).ok, true);
+});
+
+test('speck: an ungrounded tip on it holds nothing, still no pull problem; a tipped speck is not listed', () => {
+    const r = besideA([[2, 2, 12, 2, 14, 16], [2, 2, 17], [2, 2, 17]], [tip(0.35, 0.25, 5), tip(1.05, 0.25, 5), tip(1.45, 0.25, 5.25, 0.24, false)]);
+    assert.equal(r.ok, true, list(r));
+    assert.equal(r.specks.length, 0);
+});
+
+test('not a speck: too big, joins later, joins only an untipped island, last layer', () => {
+    const big = besideA([[2, 2, 12, 2, 14, 25], [2, 2, 26], [2, 2, 26]]);
+    assert.equal(islandsAt(big, 1).length, 1, list(big));
+    const later = besideA([[2, 2, 12, 2, 14, 16], [2, 2, 12, 2, 14, 16], [2, 2, 17], [2, 2, 17]]);
+    assert.equal(islandsAt(later, 1).length, 1, list(later));
+    const pair = besideA([[2, 2, 12, 2, 20, 22, 2, 25, 27], [2, 2, 12, 2, 20, 27], [2, 2, 12, 2, 20, 27]]);
+    assert.equal(islandsAt(pair, 1).length, 2, list(pair));
+    const last = besideA([[2, 2, 12, 2, 14, 16]]);
+    assert.equal(islandsAt(last, 1).length, 1, list(last));
+    // A tip that ends on the model holds nothing: the pair stays without a held start.
+    const onModel = besideA([[2, 2, 12, 2, 20, 22, 2, 25, 27], [2, 2, 12, 2, 20, 27], [2, 2, 12, 2, 20, 27]],
+        [tip(0.35, 0.25, 5), tip(1.05, 0.25, 5), tip(2.1, 0.25, 5.25, 0.24, false)]);
+    assert.equal(islandsAt(onModel, 1).length, 1, list(onModel));
+    for (const r of [big, later, pair, last, onModel]) assert.equal(r.specks.length, 0);
+});
+
+test('speck: joining an island that a grounded tip holds counts too, also in layer 0', () => {
+    const pair = besideA([[2, 2, 12, 2, 20, 22, 2, 25, 27], [2, 2, 12, 2, 20, 27], [2, 2, 12, 2, 20, 27]],
+        [tip(0.35, 0.25, 5), tip(1.05, 0.25, 5), tip(2.1, 0.25, 5.25)]);
+    assert.equal(islandsAt(pair, 1).length, 0, list(pair));
+    assert.equal(pair.specks.length, 1);
+    assert.ok(Math.abs(pair.specks[0].x - 2.6) < 1e-9, `${pair.specks[0].x}`);
+    const first = runChecker({
+        positions: new Float32Array(0), stack: synthetic([[2, 2, 12, 2, 14, 16], [2, 2, 17], [2, 2, 17]]),
+        tips: [tip(0.35, 0.25, 5), tip(1.05, 0.25, 5)], params,
+    });
+    assert.equal(first.ok, true, list(first));
+    assert.equal(first.specks.length, 1);
+});
+
+test('speck: the join may chain through another island of the same layer', () => {
+    // Layer 1: A, island m (cols 16–17), island r (cols 22–23). Layer 2: A+m joined (cols 2–15), m+r joined (cols 17–23).
+    const r = besideA([[2, 2, 12, 2, 16, 18, 2, 22, 24], [2, 2, 16, 2, 17, 24], [2, 2, 24]]);
+    assert.equal(r.ok, true, list(r));
+    assert.equal(r.specks.length, 2);
+});
+
+test('speck: the body it joins is still checked from the next layer on', () => {
+    // Untipped: A fails from layer 0; the merged body keeps failing at layers 2 and 3.
+    const r = besideA([[2, 2, 12, 2, 14, 16], [2, 2, 17], [2, 2, 17]], []);
+    assert.equal(r.specks.length, 1);
+    assert.ok(r.violations.some((v) => v.rule === 'e' && v.layerTo === 3), list(r));
+});
+
+test('sub-pixel low point: a speck when its next layer is part of the body, a problem when that is an island', () => {
+    // A 0.02 mm needle pointing down at (1.45, 0.25, 5.3), layer 1.
+    const needle = lathe([[0, 5.3], [0.02, 5.4], [0, 5.4]], 8, 1.45, 0.25);
+    const at = (above: number[][]) => runChecker({
+        positions: needle, stack: synthetic([[2, 2, 12], [2, 2, 12], ...above]), tips: [tip(0.35, 0.25, 5), tip(1.05, 0.25, 5)], params,
+    });
+    const joins = at([[2, 2, 17], [2, 2, 17]]);
+    assert.ok(!joins.violations.some((v) => /low point/.test(v.text)), list(joins));
+    assert.equal(joins.specks.length, 1);
+    assert.match(joins.specks[0].text, /^Layer 1 \(z 5\.38 mm\): low point at x 1\.5, y 0\.3 is smaller than a pixel and joins the part in the next layer$/);
+    const apart = at([[2, 2, 12, 2, 13, 25], [2, 2, 25]]);
+    assert.ok(apart.violations.some((v) => /low point/.test(v.text)), list(apart));
+    assert.equal(apart.specks.length, 0);
+});
+
+test('dimple floor: the lowest point of a pit in the top is no low point; a needle apex still is', () => {
+    // Raised cylinder with a shallow conical pit in its top, apex at z 7.78.
+    const dimpled = lathe([[0, 5], [3, 5], [3, 8], [2, 8], [0, 7.78]]);
+    const r = runChecker({ positions: dimpled, stack: raster(dimpled), tips: [], params });
+    assert.ok(!r.violations.some((v) => /low point/.test(v.text)), list(r));
+    assert.ok(check('spike', []).violations.some((v) => /low point/.test(v.text)));
+    // Near-vertical sides (3° from the axis) still hang.
+    const sharp = lathe([[0, 5], [0.3, 5 + 0.3 / Math.tan((3 * Math.PI) / 180)], [0.3, 12], [0, 12]], 32);
+    const n = runChecker({ positions: sharp, stack: raster(sharp), tips: [], params });
+    assert.ok(n.violations.some((v) => /low point/.test(v.text)), list(n));
+});
+
 test('same input twice gives identical JSON', () => {
     const tips = [tip(0, 0, 5), tip(2, 0, 5), tip(12, 0, 14.5, 0.28)];
     assert.equal(reportToJson(check('offshoot', tips)), reportToJson(check('offshoot', tips)));

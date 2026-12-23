@@ -143,7 +143,8 @@ export interface MeshMinimum {
 /**
  * Strict local minima: welded vertices lower than every edge-neighbour by more than
  * `epsMm` — the lowest point of a section that starts in thin air, kept even when
- * sub-pixel (overview §2, "mesh local minima").
+ * sub-pixel (overview §2, "mesh local minima"). A dimple floor (area-weighted normal
+ * sum with z > 0) is left out.
  */
 export function meshMinima(positions: Float32Array, epsMm = 1e-4): MeshMinimum[] {
     const q = 1e4;
@@ -174,6 +175,8 @@ export function meshMinima(positions: Float32Array, epsMm = 1e-4): MeshMinimum[]
     for (let i = 0; i < n; i++) {
         if (!(vz[i] < lowestNeighbour[i] - epsMm)) continue;
         const nx = normalSum[i * 3], ny = normalSum[i * 3 + 1], nz = normalSum[i * 3 + 2];
+        // Faces around it point up on the whole: the floor of a dimple, solid below.
+        if (nz > 0) continue;
         const len = Math.hypot(nx, ny, nz) || 1;
         out.push({ x: vx[i], y: vy[i], z: vz[i], normal: [nx / len, ny / len, nz / len] });
     }

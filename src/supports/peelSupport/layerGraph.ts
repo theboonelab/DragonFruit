@@ -7,6 +7,7 @@
  * a region belonged to at any later layer k is a walk over links stamped ≤ k.
  */
 import { type LayerStack } from './layerStack';
+import { SPECK_ISLAND_MAX_MM2 } from './params';
 
 export interface Region {
     id: number;
@@ -298,6 +299,53 @@ export function buildLayerGraph(stack: LayerStack): LayerGraph {
         ufParent: Int32Array.from(ufParent),
         ufTime: Int32Array.from(ufTime),
     };
+}
+
+/** A small start and what its body one layer up also holds of its own layer. */
+export interface SmallStart {
+    /** A region with a parent: older material. */
+    old: boolean;
+    /** Island regions, which count once a grounded tip is attached to them. */
+    islands: number[];
+}
+
+/**
+ * Speck candidates (DEFINITIONS.md "Regions, parents, bodies"): island regions of at most
+ * SPECK_ISLAND_MAX_MM2 whose body one layer up also holds another region of their layer.
+ * Layer-k regions are joined through the parent lists of layer k + 1.
+ */
+export function smallStarts(g: LayerGraph): Map<number, SmallStart> {
+    const out = new Map<number, SmallStart>();
+    const { regions, layerFirstRegion: first } = g;
+    const pa = g.stack.pxMm * g.stack.pxMm;
+    for (let k = 0; k + 1 < g.stack.layerCount; k++) {
+        const a = first[k], b = first[k + 1];
+        const cand: number[] = [];
+        for (let id = a; id < b; id++) if (regions[id].island && regions[id].n * pa <= SPECK_ISLAND_MAX_MM2 + 1e-9) cand.push(id);
+        if (cand.length === 0) continue;
+        const par = new Int32Array(b - a);
+        for (let i = 0; i < par.length; i++) par[i] = i;
+        for (let id = b; id < first[k + 2]; id++) {
+            const ps = regions[id].parents;
+            for (let i = 1; i < ps.length; i++) {
+                const ri = ufFind(par, ps[0] - a), rj = ufFind(par, ps[i] - a);
+                if (ri !== rj) par[Math.max(ri, rj)] = Math.min(ri, rj);
+            }
+        }
+        const groups = new Map<number, SmallStart>();
+        for (let id = a; id < b; id++) {
+            const root = ufFind(par, id - a);
+            const joined = groups.get(root) ?? { old: false, islands: [] };
+            if (regions[id].island) joined.islands.push(id); else joined.old = true;
+            groups.set(root, joined);
+        }
+        for (const id of cand) {
+            const joined = groups.get(ufFind(par, id - a))!;
+            const islands = joined.islands.filter((q) => q !== id);
+            if (joined.old || islands.length > 0) out.set(id, { old: joined.old, islands });
+        }
+    }
+    return out;
 }
 
 /** Region id at pixel (col, row) of layer k, or −1. */

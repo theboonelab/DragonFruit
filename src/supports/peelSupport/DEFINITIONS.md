@@ -60,6 +60,13 @@ them, within `maxRounds`.
   when not `onPlate` is all islands).
 - **Body at layer k**: connected component of the graph whose nodes are the regions
   of layers 0..k and whose edges are parent links. Bodies only merge as k grows.
+- **Speck**: an island region r of layer k with px² × pixels ≤ `SPECK_ISLAND_MAX_MM2`
+  (0.1 mm², + 1e-9) whose body at layer k+1 also holds another region of layer k that
+  has a parent or a grounded tip attached to it at layer k (links may chain through layers
+  k and k+1). Never in the last layer, for untipped islands that join only each other, or
+  for a start that grows on its own. A speck still gets a tip if one can be placed; it is
+  never a failure of (a), (d), (e), (f) or (i) at layer k (planner: no "cannot be made
+  safe" entry). Not the 0.2 mm² stretch limit of rule (i).
 
 ## Surface and fresh pixels
 
@@ -124,7 +131,12 @@ ledge growing off older material is measured from that material).
   rasterized layer). Also every **sub-pixel minimum** — a mesh vertex lower than
   all its edge-neighbours by > 1e-4 mm (vertices welded at 1e-4 mm) with no solid
   pixel within Chebyshev 1 of its pixel at layerOfZ(z_v) — has a tip within 0.3 mm
-  (3D) of it. Violation location: region centroid / vertex.
+  (3D) of it. A vertex whose summed face normal (un-normalised cross products, i.e.
+  area-weighted) has z > 0 is a dimple floor (solid below) and no minimum. A
+  sub-pixel minimum is a speck (area 0) when at layer k+1 a solid pixel within
+  Chebyshev 1 of its pixel belongs to a region with a parent (none past the last
+  layer). Neither a speck region nor a speck minimum needs a tip. Violation location:
+  region centroid / vertex.
 - **(b) Bridges**: for each bridge patch take the pair of stretches A, B that
   defines its span; g_A, g_B = geodesic distance from A, B through the patch.
   (b1) some tip attached at this layer has a tip pixel in the patch with
@@ -133,7 +145,8 @@ ledge growing off older material is measured from that material).
 - **(c) Cantilevers**: every pixel of a cantilever patch has D ≤ max_overhang.
 - **(d) Coverage**: every fresh pixel q of layer k (island, bridge, cantilever
   patches) has a tip t of the same body at layer k, attached at layer k_t ≤ k,
-  with XY distance(q, t) ≤ coverageRadius(z_mid(k) − z_mid(k_t)).
+  with XY distance(q, t) ≤ coverageRadius(z_mid(k) − z_mid(k_t)). Fresh pixels of a
+  speck at its layer are exempt.
 - **Load of body B at layer k**: A_solid = px² × (pixels of B's layer-k regions);
   A_void = px² × (pixels of sealed holes whose surrounding region is one of B's
   layer-k regions); F = peelPressure × (A_solid + suction_void_factor × A_void);
@@ -152,6 +165,8 @@ ledge growing off older material is measured from that material).
   σ_peak = σ_i + (d/2)·√(β² + γ²), u = σ_peak / tip_strength(d); pixels: u = σ_i /
   green. Only u > 0 counts (compression never limits); no positive u → margin ∞.
   Violation when < 1. No anchors → 0.
+  (e), (f): a speck's body at its own layer k is exempt and left out of the layer's and
+  the minimum margins; its F still counts in the layer's pull.
 - **(g) Neck margin**: Anc = regions of B in layers < k reachable from B's layer-k
   regions by following parent links downward only. A_anc(j) = px² × pixels of Anc
   regions in layer j. j_low = the lowest layer holding an Anc region. Cut layers:
@@ -176,7 +191,8 @@ ledge growing off older material is measured from that material).
   layer ≤ k, or (when `onPlate`) a solid pixel of layer 0 (at zBase). `onPlate` layer 0
   has none. The checker allows one px more (a tip sits on a pixel centre), joins failures
   of one body up to 0.5 mm of layers apart into one stretch, and drops stretches under
-  0.2 mm² in all (specks; rule (a) covers them). A warning in its own list (`uneven`):
+  0.2 mm² in all (small stretches; rule (a) covers them) and underside pixels of a speck
+  at its own layer. A warning in its own list (`uneven`):
   it never clears `ok`. The planner counts a spot no column can reach as refused and
   goes on; it is not listed under "cannot be made safe".
 - **(j) Stems in the part**: the stems are the straight round bars a support is built of
@@ -193,9 +209,11 @@ ledge growing off older material is measured from that material).
 `runChecker(input) → CheckerReport` (JSON-serialisable) and `checkerSummary(report)
 → string` (plain language). Report: violations (rule, layer, z, x, y, body, value,
 text), counts per rule, min capacity / balance / neck margin with layer and z,
-per-layer minimum margins and peak load, suction cups, peak F (N) with its layer,
-plate/raft contact area (report only), tip counts, unattached tips, and the
-planner's `unsatisfiable` list when given. Summary order: verdict (safe / not
-safe, number of problems); lowest safety margin and where; layers that cannot be
-made safe → "reorient the part"; suction cups → "add a vent hole ≥ 2.5–3.5 mm";
-weak necks; peak pull vs plate contact area.
+per-layer minimum margins and peak load, suction cups, specks (each speck region
+with no tip attached, and each sub-pixel-minimum speck with no tip within 0.3 mm; a
+note: never in `ok`, violations or counts), peak F (N) with its layer, plate/raft
+contact area (report only), tip counts, unattached tips, and the planner's
+`unsatisfiable` list when given. Summary order: verdict (safe / not safe, number of
+problems); lowest safety margin and where; layers that cannot be made safe →
+"reorient the part"; uneven spread (warning); specks (note); suction cups → "add a
+vent hole ≥ 2.5–3.5 mm"; weak necks; peak pull vs plate contact area.
