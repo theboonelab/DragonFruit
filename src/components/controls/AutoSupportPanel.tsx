@@ -108,7 +108,9 @@ async function planAutoSupports(
 
 export function AutoSupportPanel({ islands, hasGeometry, activeModelId, autoLift, onAutoLiftChange, onBeforeRun, getCavityGeometry }: AutoSupportPanelProps) {
   const { _ } = useLingui();
-  const [expanded, setExpanded] = useFloatingPanelCollapse(true);
+  // Patched: the peel-aware report can be taller than the window. With auto-collapse the dock folded this panel the
+  // moment a report appeared, which also dropped the report; without it the dock scrolls.
+  const [expanded, setExpanded] = useFloatingPanelCollapse(true, { autoCollapse: false });
   const [busy, setBusy] = React.useState(false);
   const [showSettings, setShowSettings] = React.useState(false);
   const [showDiscardSettingsDialog, setShowDiscardSettingsDialog] = React.useState(false);
