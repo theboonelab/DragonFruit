@@ -104,6 +104,29 @@ export function useFloatingPanelCollapse(defaultExpanded = true, options?: { aut
   return [expanded, setExpanded] as const;
 }
 
+/**
+ * Width the dock's own scroll bar takes from its content: 0 while it does not
+ * scroll. The dock is widened by it, or its fixed-width panels lose that much.
+ */
+function useScrollbarWidth() {
+  const [element, ref] = React.useState<HTMLDivElement | null>(null);
+  const [width, setWidth] = React.useState(0);
+
+  React.useLayoutEffect(() => {
+    if (!element) return undefined;
+
+    const update = () => setWidth(Math.max(0, element.offsetWidth - element.clientWidth));
+    update();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    // The bar appearing or going away resizes the dock's content box.
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [element]);
+
+  return [ref, width] as const;
+}
+
 type WindowContextMenuState = {
   panelId: string;
   x: number;
@@ -534,6 +557,8 @@ export function FloatingPanelStack({ children, leftInsetPx = 0, rightInsetPx = 0
 
   const leftWidth = dockWidth(leftPanels);
   const rightWidth = dockWidth(rightPanels);
+  const [leftDockRef, leftScrollbar] = useScrollbarWidth();
+  const [rightDockRef, rightScrollbar] = useScrollbarWidth();
   // A panel widened past its dock has to be allowed to spill over the canvas.
   // The dock only drops its clipping while that is true, so the normal case
   // keeps its vertical scrolling.
@@ -999,11 +1024,12 @@ export function FloatingPanelStack({ children, leftInsetPx = 0, rightInsetPx = 0
         style={{ left: 0 }}
       >
         <div
+          ref={leftDockRef}
           data-dock="left"
           className="absolute top-0 bottom-0 flex flex-col pointer-events-none"
           style={{
             left: leftInsetPx,
-            width: leftWidth,
+            width: leftWidth + leftScrollbar,
             padding: PANEL_MARGIN,
             gap: PANEL_GAP,
             alignItems: 'flex-start',
@@ -1015,11 +1041,12 @@ export function FloatingPanelStack({ children, leftInsetPx = 0, rightInsetPx = 0
         </div>
 
         <div
+          ref={rightDockRef}
           data-dock="right"
           className="absolute top-0 bottom-0 flex flex-col pointer-events-none"
           style={{
             right: rightInsetPx,
-            width: rightWidth,
+            width: rightWidth + rightScrollbar,
             padding: PANEL_MARGIN,
             gap: PANEL_GAP,
             alignItems: 'flex-end',

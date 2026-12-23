@@ -127,7 +127,7 @@ function Choice<T extends string>({ label, group, options, value, onChange }: {
                         title={o.hint}
                         variant="secondary"
                         size="auto"
-                        className="min-w-0 flex-1 !h-7 px-1 text-[11px]"
+                        className="min-w-0 flex-1 !h-7 !px-1 text-[11px]"
                         style={value === o.value ? TOGGLE_ON_STYLE : TOGGLE_OFF_STYLE}
                         data-peel-choice={`${group}:${o.value}`}
                     >
