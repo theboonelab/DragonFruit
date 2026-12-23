@@ -33,6 +33,8 @@ import {
     safetyFactorOf, styleContactMm, STYLE_MATCH_TOLERANCE_MM, type HoldLevel, type PeelSupportParams, type SupportStyle,
 } from './params';
 import { installPeelStockInputs, PEEL_AUTO_BRACING, selectStyleBand } from './stockInputs';
+import { allSupportElements, elementHitsPart, partDistanceField, supportElements, supportsInPart } from './clearance';
+import { stateWithoutEntities } from './replace';
 
 export interface PeelRunInput {
     modelId: string;
@@ -56,6 +58,10 @@ export interface PeelRunSummary {
     upgrades: number;
     culled: number;
     replaced: number;
+    /** Router results refused because a stem would touch or cross the part. */
+    refusedInPart: number;
+    /** Braces left out because they would touch or cross the part. */
+    bracesInPart: number;
     rounds: number;
     /** Read-back rounds and the tips whose counted diameter they corrected. */
     readBackRounds: number;
@@ -104,7 +110,27 @@ function findEntity(draft: SupportState, id: string): { typeId: SupportTypeId; e
     return null;
 }
 
+/** The support a hosted member (branch, leaf) hangs on, or null for one with its own foot. */
+function hostOf(draft: SupportState, entity: Record<string, unknown>): string | null {
+    const knot = draft.knots[entity.parentKnotId as string];
+    if (!knot) return null;
+    for (const d of SUPPORT_TYPES) {
+        const coll = draft[d.location.key] as unknown as Record<string, { segments?: Array<{ id: string }> }> | undefined;
+        for (const [id, e] of Object.entries(coll ?? {})) {
+            if (id === knot.parentShaftId || e.segments?.some((s) => s.id === knot.parentShaftId)) return id;
+        }
+    }
+    return null;
+}
+
 const MODEL_TO_MODEL = new Set<string>(['twig', 'stick']);
+
+/** Hosts tried for one tip when the router's pick would run through the part. */
+const MAX_HOST_TRIES = 6;
+/** A closed spot refuses tips this close to it (mm). */
+const CLOSED_SPOT_MM = 0.5;
+/** Radius a shaft may still gain after placement (forest profile, column rule), kept free of the part (mm). */
+const GROWTH_ALLOWANCE_MM = 0.2;
 
 /**
  * The stock router as a `TipPlacer`: each request is a contact the run already
@@ -118,7 +144,10 @@ export class StockPlacer implements TipPlacer {
     readonly placedIds = new Map<string, TipRequest>();
     /** Router refusals by reason. */
     readonly rejections: Record<string, number> = {};
-    private readonly gridHostIds = new Set<string>();
+    /** Router results refused by the part gate (`clearance.ts`). */
+    inPart = 0;
+    /** Spots whose support ran into the part once built at full size: refused, so the planner uses another. */
+    private readonly closed: Array<[number, number, number]> = [];
 
     constructor(
         base: SupportState,
@@ -150,15 +179,9 @@ export class StockPlacer implements TipPlacer {
 
     place(req: TipRequest) {
         if (req.nz >= 0) return null;
-        let res;
-        selectStyleBand(req.style);
-        try {
-            res = placeOneCandidate(this.candidateFor(req), this.draft, undefined, this.gridHostIds, this.mesh, this.ctx);
-        } catch {
-            return null;
-        } finally {
-            selectStyleBand(this.runStyle);
-        }
+        if (this.closed.some(([x, y, z]) => Math.hypot(x - req.x, y - req.y, z - req.z) < CLOSED_SPOT_MM)) return null;
+        const res = this.route(req);
+        if (!res) return null;
         this.draft = res.draft;
         if (res.kind === 'reject' || !res.entityId) {
             this.rejections[res.rejectedReason ?? 'unknown'] = (this.rejections[res.rejectedReason ?? 'unknown'] ?? 0) + 1;
@@ -177,6 +200,45 @@ export class StockPlacer implements TipPlacer {
             entityId: res.entityId,
             contactId: `${res.entityId}:${contact.field}`,
         };
+    }
+
+    closeSpot(req: TipRequest): void {
+        this.closed.push([req.x, req.y, req.z]);
+    }
+
+    /**
+     * One router call, repeated without the host it picked while the support it built
+     * would touch the part: the router then offers the next host, or a column of its own.
+     */
+    private route(req: TipRequest): ReturnType<typeof placeOneCandidate> | null {
+        const sdf = partDistanceField(this.mesh);
+        const without = new Set<string>();
+        // Bridges, islands and ledges have no other spot to go to: they may take a column with no
+        // room to grow (the finishing pass still removes it if it ends up in the part).
+        const mustHave = req.source === 'P1' || req.source === 'P2' || req.source === 'P3';
+        let tight: ReturnType<typeof placeOneCandidate> | null = null;
+        selectStyleBand(req.style);
+        try {
+            for (let i = 0; i < MAX_HOST_TRIES; i++) {
+                // The router writes into the draft it is given: a refused support must not stay in ours.
+                const res = placeOneCandidate(this.candidateFor(req), createOwnedDraft(this.draft), undefined, without, this.mesh, this.ctx);
+                if (res.kind === 'reject' || !res.entityId || !sdf) return res;
+                const found = findEntity(res.draft, res.entityId);
+                if (!found) return res;
+                const elements = supportElements(res.draft, found.typeId, found.entity as { id: string });
+                if (!elements.some((e) => elementHitsPart(sdf, e, GROWTH_ALLOWANCE_MM))) return res;
+                if (mustHave && !tight && !elements.some((e) => elementHitsPart(sdf, e))) tight = res;
+                this.inPart++;
+                const host = hostOf(res.draft, found.entity);
+                if (!host || without.has(host)) break;
+                without.add(host);
+            }
+            return tight ?? { kind: 'reject', draft: this.draft, rejectedReason: undefined };
+        } catch {
+            return null;
+        } finally {
+            selectStyleBand(this.runStyle);
+        }
     }
 
     upgrade(tip: PlanTip, _style: SupportStyle, diameterMm: number): number | null {
@@ -312,7 +374,7 @@ function computeWithStockInputs(input: PeelRunInput): PeelRunResult {
     planner.run();
 
     // Finishing passes in the stock order, the column rule, then read back what was built.
-    let culled = 0, replaced = 0;
+    let culled = 0, replaced = 0, bracesInPart = 0;
     const thickened = new Set<string>();
     const changed = () => placer.placedIds.size > 0;
     const finish = () => {
@@ -339,6 +401,24 @@ function computeWithStockInputs(input: PeelRunInput): PeelRunResult {
         if (col.thickened.length > 0) {
             for (const id of col.thickened) thickened.add(id);
             draft = syncContactConeDiameters(computeForestDiameterProfile(col.state));
+        }
+        // Growth may have pushed a stem into the part: that support (and what hangs on it) goes back
+        // through the router once at its final size; one that still touches is left out and its spot
+        // closed, and the next round's passes fill the gap from other spots.
+        for (let pass = 0; pass < 3; pass++) {
+            const hit = supportsInPart(draft, modelId, mesh, new Set(placer.placedIds.keys()));
+            if (hit.size === 0) break;
+            const before = draft;
+            draft = stateWithoutEntities(draft, [...hit]);
+            placer.draft = draft;
+            const gone = [...placer.placedIds.keys()].filter((id) => findEntity(before, id) && !findEntity(draft, id));
+            culled += gone.length;
+            for (const id of gone) {
+                const req = placer.placedIds.get(id)!;
+                if (pass === 0 && placer.place({ ...req, id: `${req.id}-clear` })) replaced++;
+                else if (hit.has(id)) placer.closeSpot(req);
+            }
+            draft = syncContactConeDiameters(computeForestDiameterProfile(placer.draft));
         }
         placer.draft = draft;
     };
@@ -369,6 +449,11 @@ function computeWithStockInputs(input: PeelRunInput): PeelRunResult {
         } catch (e) {
             console.warn('[PeelSupport] auto-brace failed (non-fatal):', e);
         }
+        // Stock bracing tests a brace at 1 mm; it is built at the mean of its shafts.
+        const braces = new Set(Object.values(placer.draft.braces).filter((b) => b.modelId === modelId && !(b.id in baseState.braces)).map((b) => b.id));
+        const hitBraces = supportsInPart(placer.draft, modelId, mesh, braces);
+        bracesInPart = hitBraces.size;
+        if (hitBraces.size > 0) placer.draft = stateWithoutEntities(placer.draft, [...hitBraces]);
         planner.applyBuilt(built());
     }
     const draft = placer.draft;
@@ -377,7 +462,7 @@ function computeWithStockInputs(input: PeelRunInput): PeelRunResult {
     // Independent check of the finished state.
     progress('Peel supports: checking', 0, 1);
     const finalTips = tipsFromSupportState(draft, modelId);
-    const report = runChecker({ positions, stack, params, tips: checkerTips(finalTips), unsatisfiable: planned.unsatisfiable });
+    const report = runChecker({ positions, stack, params, tips: checkerTips(finalTips), stems: allSupportElements(draft, modelId), unsatisfiable: planned.unsatisfiable });
 
     const builtById = new Map(finalTips.map((t) => [t.id, t.contactDiameterMm]));
     let maxDiff = 0, larger = 0;
@@ -422,7 +507,7 @@ function computeWithStockInputs(input: PeelRunInput): PeelRunResult {
             tipsBySource: planned.stats.tipsBySource,
             placementFailures: planned.stats.placementFailures,
             upgrades: planned.stats.upgrades,
-            culled, replaced,
+            culled, replaced, refusedInPart: placer.inPart, bracesInPart,
             rounds: planned.stats.rounds,
             readBackRounds: planned.stats.readBackRounds,
             readBackCorrections: planned.stats.readBackCorrections,

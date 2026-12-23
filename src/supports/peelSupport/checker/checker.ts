@@ -23,12 +23,21 @@ export { computePlateContact, type PlateContact } from './plate';
 
 export interface CheckerTip { id: string; x: number; y: number; z: number; contactDiameterMm: number; grounded: boolean }
 export interface CheckerUnsatisfiable { layer: number; z: number; rule: string; shortfallN?: number; text: string }
+/** One solid length of a support as it is built: a straight round bar, radius ra at A to rb at B. */
+export interface CheckerStem {
+    entityId: string; ax: number; ay: number; az: number; ra: number; bx: number; by: number; bz: number; rb: number;
+    /** Where this support is meant to touch the part. */
+    contacts: Array<{ x: number; y: number; z: number }>;
+}
 export interface CheckerInput {
     positions: Float32Array; stack: LayerStack; tips: CheckerTip[]; params: PeelSupportParams; unsatisfiable?: CheckerUnsatisfiable[];
+    /** Support stems, for rule (j) (omitted: not checked). */
+    stems?: CheckerStem[];
     /** Supports + raft as world triangles, as the slicer gets them (omitted: plate contact counts the part only). */
     supportSoup?: Float32Array | null;
 }
-export type CheckerRule = 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g';
+/** (h), suction cups, is a report of its own (`suctionCups`). */
+export type CheckerRule = 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'i' | 'j';
 export interface CheckerViolation { rule: CheckerRule; layerFrom: number; layerTo: number; layer: number; z: number; x: number; y: number; body: number; value?: number; pixels?: number; text: string }
 export interface CheckerMargin { value: number; layer: number; z: number }
 export interface CheckerLayerRow { layer: number; z: number; forceN: number; capacityMargin: number; balanceMargin: number; neckMargin: number }
@@ -39,6 +48,8 @@ export interface CheckerReport {
     holdLevel: string;
     safetyFactor: number;
     violations: CheckerViolation[];
+    /** Rule (i): stretches farther from a tip than the hold level's even spread. A warning: does not clear `ok`. */
+    uneven: CheckerViolation[];
     counts: Record<CheckerRule, number>;
     minCapacityMargin: CheckerMargin | null;
     minBalanceMargin: CheckerMargin | null;
@@ -56,7 +67,11 @@ export interface CheckerReport {
     unsatisfiable: CheckerUnsatisfiable[];
 }
 
-const RULES: CheckerRule[] = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+const RULES: CheckerRule[] = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'i', 'j'];
+/** Rule (i): stretches smaller than this in all are specks and not listed (mm²). */
+const SPECK_MM2 = 0.2;
+/** Rule (j): a support may touch the part this close to its own contact (mm). */
+const CONTACT_ZONE_MM = 0.6;
 /** Grid margin around every dense array, so 5×5 neighbourhoods never leave it. */
 const PAD = 2;
 /** D of a solid pixel no seed reaches (+∞); non-solid pixels hold Infinity. */
@@ -108,8 +123,8 @@ interface TipState {
 interface LayerFail { layer: number; value: number; x: number; y: number; body: number; pixels: number; text: string }
 interface OpenRun { from: number; to: number; root: number; pixels: number; worst: LayerFail }
 
-/** Higher value is worse for distances (b–d), lower for margins (e–g). */
-const higherIsWorse = (rule: CheckerRule) => rule === 'b' || rule === 'c' || rule === 'd';
+/** Higher value is worse for distances (b–d, i), lower for margins (e–g). */
+const higherIsWorse = (rule: CheckerRule) => rule === 'b' || rule === 'c' || rule === 'd' || rule === 'i';
 
 /**
  * Overview §1, recomputed here on purpose (no planner code): capacity (N) of a tip of
@@ -164,6 +179,9 @@ export function runChecker(input: CheckerInput): CheckerReport {
     const NBC = [px, px, px, px, SQ2, SQ2, SQ2, SQ2];
 
     const violations: CheckerViolation[] = [];
+    /** Rule (i): the farthest an underside of angle α (deg from level) may be from a tip, mm in 3D. */
+    const spreadOf = (alpha: number) => p.spreadRadiusMm[p.holdLevel] / Math.sqrt(Math.max(0.05, Math.cos((alpha * Math.PI) / 180)));
+    const spreadMax = spreadOf(p.spreadAngleDeg);
 
     // ── Tips: attach layer, pixel and tip pixels ───────────────────────────
     const tips: TipState[] = [];
@@ -291,15 +309,17 @@ export function runChecker(input: CheckerInput): CheckerReport {
         if (higherIsWorse(rule)) v.pixels = o.pixels;
         violations.push(v);
     };
-    const advanceRuns = (rule: CheckerRule, fails: Map<number, LayerFail>): void => {
+    /** `gap` = layers without a failure a run may skip: a steep underside has no new pixel in some layers. */
+    const advanceRuns = (rule: CheckerRule, fails: Map<number, LayerFail>, k = 0, gap = 0): void => {
         const next = new Map<number, OpenRun>();
         const worse = (a: LayerFail, b: LayerFail) => (higherIsWorse(rule) ? a.value > b.value : a.value < b.value);
         for (const o of open.get(rule)!) {
             const r = find(o.root);
-            if (!fails.has(r)) { closeRun(rule, o); continue; }
+            if (!fails.has(r) && (gap === 0 || k - o.to >= gap)) { closeRun(rule, o); continue; }
             const into = next.get(r);
             if (!into) { next.set(r, { ...o, root: r }); continue; }
             into.from = Math.min(into.from, o.from);
+            into.to = Math.max(into.to, o.to);
             into.pixels += o.pixels;
             if (worse(o.worst, into.worst)) into.worst = o.worst;
         }
@@ -312,6 +332,11 @@ export function runChecker(input: CheckerInput): CheckerReport {
         }
         open.set(rule, [...next.values()]);
     };
+
+    // ── Rules (i) and (j) ──────────────────────────────────────────────────
+    let plateRows: Int32Array | null = null;
+    const stems = input.stems ?? [];
+    const stemHits = new Map<string, { from: number; to: number; x: number; y: number }>();
 
     const perLayer: CheckerLayerRow[] = [];
     let minCap: CheckerMargin | null = null, minBal: CheckerMargin | null = null, minNeck: CheckerMargin | null = null;
@@ -493,6 +518,8 @@ export function runChecker(input: CheckerInput): CheckerReport {
 
         // Fresh pixels: islands, and solid surface pixels flatter than the self-support angle.
         const freshList: number[] = [];
+        /** Solid surface pixels rule (i) looks at. */
+        const underside: number[] = [];
         if (!plateLayer) {
             for (let i = 0; i < nRuns; i++) {
                 if (!regIsland[runRegion[i]]) continue;
@@ -513,8 +540,10 @@ export function runChecker(input: CheckerInput): CheckerReport {
                 const q = surf.pix[i];
                 if (surfStamp[q] !== st) continue;
                 surfStamp[q] = -st;
-                if (surfA[q] >= p.selfSupportAngleDeg) continue;
                 const at = idxOf(q % W, Math.floor(q / W));
+                // Solid in the layer below as well: a face inside the part, not an underside.
+                if (surfA[q] < p.spreadAngleDeg && Dcur[at] !== Infinity && (k === 0 || Dprev[at] === Infinity)) underside.push(q);
+                if (surfA[q] >= p.selfSupportAngleDeg) continue;
                 if (Dcur[at] === Infinity || fresh[at]) continue;
                 fresh[at] = 1;
                 freshList.push(at);
@@ -658,6 +687,43 @@ export function runChecker(input: CheckerInput): CheckerReport {
             for (let i = 0; i < filled; i++) patchLab[patchPix[i]] = -1;
         }
 
+        // (i) Even spread.
+        const failI = new Map<number, LayerFail>();
+        const nearTips = new Map<number, number[]>();
+        for (const q of underside) {
+            const c = q % W, r = Math.floor(q / W);
+            const root = find(runRegion[findRun(runs, c, r)]);
+            let list = nearTips.get(root);
+            if (!list) {
+                list = bodyTips[root].filter((ti) => surfZ[q] - tips[ti].tip.z <= spreadMax + 2 * h + px);
+                nearTips.set(root, list);
+            }
+            const x = ox + (c + 0.5) * px, y = oy - (r + 0.5) * px, zq = surfZ[q];
+            // One pixel of slack: a tip sits on a pixel centre.
+            const limit = spreadOf(surfA[q]) + px;
+            let near = Infinity;
+            for (let i = 0; i < list.length && near > limit; i++) {
+                const t = tips[list[i]].tip;
+                const d = Math.hypot(t.x - x, t.y - y, t.z - zq);
+                if (d > near) continue;
+                near = d;
+                if (d <= limit && i > 0) { const m = list[0]; list[0] = list[i]; list[i] = m; }
+            }
+            if (near <= limit || (s.onPlate && plateWithin(c, r, zq - s.zBaseMm, limit))) continue;
+            // The list holds only tips in reach; the text names the true distance.
+            for (const ti of bodyTips[root]) near = Math.min(near, Math.hypot(tips[ti].tip.x - x, tips[ti].tip.y - y, tips[ti].tip.z - zq));
+            addFail(failI, 'i', root, {
+                layer: k, value: near, x, y, body: root, pixels: 1,
+                text: near === Infinity
+                    ? `${tag(k)}: underside at x ${f1(x)}, y ${f1(y)} has no tip below it`
+                    : `${tag(k)}: underside at x ${f1(x)}, y ${f1(y)} is ${f1(near)} mm from the nearest tip (even spread ${f1(limit - px)} mm)`,
+            });
+        }
+        advanceRuns('i', failI, k, Math.ceil(0.5 / h));
+
+        // (j) Stems in the part.
+        for (let si = 0; si < stems.length; si++) stemInLayer(si, k, runs, rows);
+
         // Holes: sealed when on the plate (layer 0) or closed off from below.
         const gaps = buildLayerGaps(runs, rows, W);
         const holeLinks: number[][] = [];
@@ -776,6 +842,12 @@ export function runChecker(input: CheckerInput): CheckerReport {
         prevRuns = runs; prevRows = rows; prevRegion = runRegion; prevGaps = gaps;
     }
     for (const r of RULES) for (const o of open.get(r)!) closeRun(r, o);
+    for (const hit of stemHits.values()) {
+        violations.push({
+            rule: 'j', layerFrom: hit.from, layerTo: hit.to, layer: hit.from, z: zmid(hit.from), x: hit.x, y: hit.y, body: -1,
+            text: `${tag(hit.from)}: a support stem runs into the part at x ${f1(hit.x)}, y ${f1(hit.y)}${hit.from < hit.to ? ` (layers ${hit.from}–${hit.to})` : ''}`,
+        });
+    }
 
     // ── Suction cups ───────────────────────────────────────────────────────
     const cupMap = new Map<number, { first: number; last: number; n: number; sx: number; sy: number }>();
@@ -798,16 +870,20 @@ export function runChecker(input: CheckerInput): CheckerReport {
 
     violations.sort((a, b) => a.layerFrom - b.layerFrom || (a.rule < b.rule ? -1 : a.rule > b.rule ? 1 : 0)
         || a.body - b.body || a.x - b.x || a.y - b.y);
-    const counts = { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0 } as Record<CheckerRule, number>;
-    for (const v of violations) counts[v.rule]++;
+    // A speck (a pixel or a few in all) needs no spread; whether it hangs in mid-air is rule (a).
+    const uneven = violations.filter((v) => v.rule === 'i' && (v.pixels ?? 0) * pa >= SPECK_MM2);
+    const counts = { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, i: 0, j: 0 } as Record<CheckerRule, number>;
+    const problems = violations.filter((v) => v.rule !== 'i');
+    for (const v of [...problems, ...uneven]) counts[v.rule]++;
 
     const plate = computePlateContact(input.positions, input.supportSoup ?? null, h);
 
     return {
-        ok: violations.length === 0,
+        ok: problems.length === 0,
         holdLevel: p.holdLevel,
         safetyFactor: sf,
-        violations,
+        violations: problems,
+        uneven,
         counts,
         minCapacityMargin: minCap,
         minBalanceMargin: minBal,
@@ -825,6 +901,57 @@ export function runChecker(input: CheckerInput): CheckerReport {
     };
 
     // ── Helpers over the sweep's state ─────────────────────────────────────
+
+    /** Rule (i): is a solid pixel of layer 0 within `reach` mm (3D) of the point `up` mm above it? */
+    function plateWithin(col: number, row: number, up: number, reach: number): boolean {
+        const flat2 = (reach * reach - up * up) / pa;
+        if (flat2 < 0) return false;
+        const base = s.runs[0], n = Math.floor(Math.sqrt(flat2));
+        plateRows ??= rowIndex(base, H);
+        for (let r = Math.max(0, row - n); r <= Math.min(H - 1, row + n); r++) {
+            const w = Math.sqrt(flat2 - (r - row) ** 2);
+            for (let j = plateRows[r]; j < plateRows[r + 1]; j++) {
+                if (base[j * 3 + 1] <= col + w && base[j * 3 + 2] - 1 >= col - w) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Rule (j): the stem's cut through layer k, one pixel thinner all round so a stem that
+     * only brushes a pixel edge passes, against the layer's solid pixels.
+     */
+    function stemInLayer(si: number, k: number, runs: Int32Array, rows: Int32Array): void {
+        const e = stems[si];
+        const z0 = zmid(k) - h / 2, z1 = z0 + h, dz = e.bz - e.az;
+        if (Math.max(e.az, e.bz) < z0 || Math.min(e.az, e.bz) > z1) return;
+        const level = Math.abs(dz) < 1e-9;
+        const tA = level ? 0 : (z0 - e.az) / dz, tB = level ? 1 : (z1 - e.az) / dz;
+        const t0 = Math.max(0, Math.min(tA, tB)), t1 = Math.min(1, Math.max(tA, tB));
+        const steps = Math.max(1, Math.ceil((Math.hypot(e.bx - e.ax, e.by - e.ay) * (t1 - t0)) / px));
+        for (let i = 0; i <= steps; i++) {
+            const t = t0 + ((t1 - t0) * i) / steps;
+            const x = e.ax + (e.bx - e.ax) * t, y = e.ay + (e.by - e.ay) * t, zt = e.az + dz * t;
+            const R = e.ra + (e.rb - e.ra) * t - px;
+            if (R <= 0) continue;
+            for (let r = Math.max(0, rowOfY(s, y + R)); r <= Math.min(H - 1, rowOfY(s, y - R)); r++) {
+                const py = oy - (r + 0.5) * px, w2 = R * R - (py - y) ** 2;
+                if (w2 < 0) continue;
+                const w = Math.sqrt(w2);
+                for (let j = rows[r]; j < rows[r + 1]; j++) {
+                    const c0 = Math.max(runs[j * 3 + 1], Math.ceil((x - w - ox) / px - 0.5));
+                    const c1 = Math.min(runs[j * 3 + 2] - 1, Math.floor((x + w - ox) / px - 0.5));
+                    for (let c = c0; c <= c1; c++) {
+                        const pxX = ox + (c + 0.5) * px;
+                        if (e.contacts.some((q) => Math.hypot(q.x - pxX, q.y - py, q.z - zt) < CONTACT_ZONE_MM + px)) continue;
+                        const hit = stemHits.get(e.entityId);
+                        if (hit) hit.to = k; else stemHits.set(e.entityId, { from: k, to: k, x: pxX, y: py });
+                        return;
+                    }
+                }
+            }
+        }
+    }
 
     /** Rule (a)'s second clause: a tip with z in [z_mid − h/2 − 1, z_mid] within px of a pixel of island g. */
     function islandHasNearTip(g: number): boolean {
@@ -1000,6 +1127,8 @@ const RULE_LABELS: Record<CheckerRule, string> = {
     e: 'layers whose pull exceeds what the tips hold',
     f: 'layers where one tip carries too much (lopsided pull)',
     g: 'weak necks (thin section under a big layer)',
+    i: 'stretches with tips farther apart than the even spread',
+    j: 'support stems running into the part',
 };
 
 const countLine = (r: CheckerReport, rule: CheckerRule) => {
@@ -1019,11 +1148,15 @@ export function checkerSummary(report: CheckerReport): string {
     lines.push(low
         ? `Lowest safety margin: ${low.value.toFixed(2)} at layer ${low.layer} (z ${low.z.toFixed(2)} mm) — below 1.00 means the pull can tear the part off its supports`
         : 'Lowest safety margin: none (nothing pulls on the part)');
-    for (const rule of ['a', 'b', 'c', 'd', 'e', 'f'] as CheckerRule[]) {
+    for (const rule of ['a', 'b', 'c', 'd', 'e', 'f', 'j'] as CheckerRule[]) {
         if (report.counts[rule] > 0) lines.push(countLine(report, rule));
     }
     for (const u of report.unsatisfiable) {
         lines.push(`Cannot be made safe at layer ${u.layer} (z ${u.z.toFixed(2)} mm): ${u.text} → reorient the part`);
+    }
+    if (report.uneven.length > 0) {
+        const worst = report.uneven.reduce((m, v) => ((v.value ?? 0) > (m.value ?? 0) ? v : m));
+        lines.push(`Uneven spread (warning) in ${report.uneven.length} ${report.uneven.length === 1 ? 'place' : 'places'}; worst: ${worst.text}`);
     }
     for (const c of report.suctionCups) lines.push(c.text);
     if (report.counts.g > 0) lines.push(countLine(report, 'g'));

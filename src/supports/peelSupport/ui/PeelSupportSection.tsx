@@ -63,6 +63,7 @@ const ADVANCED: Array<{ key: NumKey; label: string }> = [
     { key: 'shaftSlenderness', label: 'Shaft slenderness (height / diameter)' },
     { key: 'partGreenStrengthNPerMm2', label: 'Part green strength (N/mm²)' },
     { key: 'minBridgeSpanMm', label: 'Min bridge span (mm)' },
+    { key: 'spreadAngleDeg', label: 'Even spread up to (° from level)' },
     { key: 'minTipSpacingMm', label: 'Min tip spacing (mm)' },
     { key: 'suctionVoidFactor', label: 'Suction void factor' },
     { key: 'braceHeightMm', label: 'Brace height (mm)' },
@@ -272,7 +273,7 @@ export function PeelSupportSection({
             <Button
                 onClick={generate}
                 disabled={!canRun || running}
-                title="Place supports by peel force: bridges, islands, overhangs, coverage, then enough tips under every layer's pull, at the chosen hold and style"
+                title="Place supports by peel force: bridges, islands, overhangs, coverage, an even spread up the part, then enough tips under every layer's pull, at the chosen hold and style"
                 variant="secondary"
                 size="auto"
                 className="w-full !h-8 text-[11px] disabled:opacity-50"
@@ -367,6 +368,15 @@ export function PeelSupportSection({
                                     />
                                 </Row>
                             ))}
+                            {HOLD_LEVELS.map((l) => (
+                                <Row key={`spread-${l}`} label={`Even spread — ${l} (mm)`} hint={`At hold level ${LEVEL_NAME[l]}, no underside is farther than this from a tip below it (steeper undersides a little more). Lower: more tips, closer together.`}>
+                                    <NumberField
+                                        value={params.spreadRadiusMm[l]}
+                                        testId={`spread-${l}`}
+                                        onCommit={(v) => update({ spreadRadiusMm: { ...params.spreadRadiusMm, [l]: v } })}
+                                    />
+                                </Row>
+                            ))}
                             {ADVANCED.map((f) => (
                                 <Row key={f.key} label={f.label}>
                                     <NumberField value={params[f.key]} onCommit={(v) => update({ [f.key]: v } as Partial<PeelSupportParams>)} testId={f.key} />
@@ -414,7 +424,7 @@ export function PeelSupportSection({
                     </pre>
                     <div className="flex gap-1.5">
                         <Button onClick={() => setShowDetails(!showDetails)} variant="secondary" size="auto" className="flex-1 !h-6 text-[10px]">
-                            {showDetails ? 'Hide problems' : `Problems (${report.violations.length})`}
+                            {showDetails ? 'Hide problems' : `Problems (${report.violations.length})${report.uneven.length > 0 ? `, warnings (${report.uneven.length})` : ''}`}
                         </Button>
                         <Button
                             onClick={() => { void navigator.clipboard?.writeText(`${reportText(outcome)}\n\n${reportToJson(report)}`); }}
@@ -427,7 +437,7 @@ export function PeelSupportSection({
                     </div>
                     {showDetails && (
                         <ul className="text-[10px] space-y-0.5 max-h-48 overflow-auto" style={{ color: 'var(--text-muted)' }}>
-                            {report.violations.slice(0, 200).map((v, i) => (
+                            {[...report.violations, ...report.uneven].slice(0, 200).map((v, i) => (
                                 <li key={i}>({v.rule}) {v.text}</li>
                             ))}
                         </ul>

@@ -276,3 +276,33 @@ export function rasterizeSoup(positions: Float32Array, opts: RasterizeOptions): 
         onPlate: zBase <= 0.5 * h,
     };
 }
+
+/** Distance (mm, exact) from every pixel centre to the nearest solid pixel centre of layer k; Infinity when the layer is empty. */
+export function distanceToLayer(s: LayerStack, k: number): Float32Array {
+    const W = s.width, H = s.height;
+    const FAR = 1e12;
+    const f = new Float64Array(W * H).fill(FAR);
+    const runs = s.runs[k];
+    for (let i = 0; i < runs.length; i += 3) f.fill(0, runs[i] * W + runs[i + 1], runs[i] * W + runs[i + 2]);
+    // Lower envelope of parabolas, columns then rows.
+    const n = Math.max(W, H);
+    const v = new Int32Array(n), zz = new Float64Array(n + 1), g = new Float64Array(n);
+    const line = (at: number, step: number, len: number) => {
+        for (let i = 0; i < len; i++) g[i] = f[at + i * step];
+        let j = 0;
+        v[0] = 0; zz[0] = -Infinity; zz[1] = Infinity;
+        for (let q = 1; q < len; q++) {
+            let x = (g[q] + q * q - g[v[j]] - v[j] * v[j]) / (2 * (q - v[j]));
+            while (x <= zz[j]) { j--; x = (g[q] + q * q - g[v[j]] - v[j] * v[j]) / (2 * (q - v[j])); }
+            v[++j] = q; zz[j] = x; zz[j + 1] = Infinity;
+        }
+        j = 0;
+        for (let q = 0; q < len; q++) {
+            while (zz[j + 1] < q) j++;
+            f[at + q * step] = Math.min(FAR, (q - v[j]) * (q - v[j]) + g[v[j]]);
+        }
+    };
+    for (let c = 0; c < W; c++) line(c, W, H);
+    for (let r = 0; r < H; r++) line(r * W, 1, W);
+    return Float32Array.from(f, (d) => (d >= FAR ? Infinity : Math.sqrt(d) * s.pxMm));
+}

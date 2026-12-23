@@ -10,6 +10,7 @@ import { computePeelSupportPlan, checkerTips, type PeelRunSummary } from './peel
 import { rasterizeSoup, worldSoupFromMesh } from './layerStack';
 import { tipsFromSupportState } from './tips';
 import { runChecker, type CheckerReport } from './checker/checker';
+import { allSupportElements } from './clearance';
 import type { PeelSupportParams } from './params';
 import type { AutoSupportPlan } from '../autoSupport/types';
 import type { SupportState } from '../types';
@@ -60,7 +61,7 @@ export function runPeelOnMesh(
         const positions = worldSoupFromMesh(mesh);
         const stack = rasterizeSoup(positions, { pxMm: params.analysisPxMm, layerHeightMm });
         const tips = checkerTips(tipsFromSupportState(baseState, modelId));
-        return { plan: null, summary: null, report: runChecker({ positions, stack, params, tips }) };
+        return { plan: null, summary: null, report: runChecker({ positions, stack, params, tips, stems: allSupportElements(baseState, modelId) }) };
     }
     const run = computePeelSupportPlan({ modelId, mesh, baseState, params, layerHeightMm, onProgress });
     return { plan: run.plan, summary: run.summary, report: run.report };

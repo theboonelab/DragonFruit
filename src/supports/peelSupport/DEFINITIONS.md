@@ -14,7 +14,8 @@ Units: mm, mm², N, N/mm², degrees. World Z up, plate at Z = 0.
 
 `params.ts`: `PeelSupportParams`, `normalizePeelSupportParams`, `peelPressure(p)`
 (= `p_ref × clamp(lift / ref_lift, 0.5, 2)`), `coverageRadius(p, dz)` (piecewise
-linear through the `coverageCurve` pairs (r, dz), flat past the last pair).
+linear through the `coverageCurve` pairs (r, dz), flat past the last pair),
+`spreadReach(p, α)` (rule (i); the checker computes its own).
 `partGreenStrengthNPerMm2` = green strength (N/mm²). `safety_factor` =
 `safetyFactors[holdLevel]` (light / medium / heavy).
 
@@ -168,6 +169,24 @@ ledge growing off older material is measured from that material).
   of sealed holes linked through shared pixels across layers = one cup: first and
   last layer, max area, its centroid) with "add a vent hole ≥ 2.5–3.5 mm". Not a
   violation by itself; its area is in the load.
+- **(i) Even spread**: every **underside pixel** of layer k — a surface pixel with
+  α < spread_angle, solid in layer k and not solid in layer k−1 (solid below = a face
+  inside overlapping solids) — has, within reach(α) = spread_radius[holdLevel] /
+  √(max(0.05, cos α)) mm in 3D of its surface point, a tip of the same body attached at a
+  layer ≤ k, or (when `onPlate`) a solid pixel of layer 0 (at zBase). `onPlate` layer 0
+  has none. The checker allows one px more (a tip sits on a pixel centre), joins failures
+  of one body up to 0.5 mm of layers apart into one stretch, and drops stretches under
+  0.2 mm² in all (specks; rule (a) covers them). A warning in its own list (`uneven`):
+  it never clears `ok`. The planner counts a spot no column can reach as refused and
+  goes on; it is not listed under "cannot be made safe".
+- **(j) Stems in the part**: the stems are the straight round bars a support is built of
+  (`clearance.ts` `supportElements`: root cone, shaft segments, contact cones as drawn and
+  as the slicer builds them, braces at the mean of their host shafts). Checked on the
+  layer raster: at every layer a stem crosses, no solid pixel lies within its radius − px
+  of its axis, except within 0.6 mm + px of that support's own contacts. One violation
+  per support. The planner's gate is separate and stricter: exact axis-to-mesh distance ≥
+  radius + 0.1 mm for shafts, roots and braces (+ 0.2 mm for growth when placed), ≥ radius
+  for cones.
 
 ## Checker output
 

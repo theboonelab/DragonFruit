@@ -4,6 +4,7 @@ import {
     createDefaultPeelSupportParams,
     normalizePeelSupportParams,
     PEEL_SUPPORT_ADVANCED_CONSTRAINTS,
+    spreadReach,
 } from '../params';
 
 test('advanced numbers are clamped: negative → min, NaN → default, maxRounds whole', () => {
@@ -30,4 +31,15 @@ test('coverage curve: bad points dropped, sorted by dz; nothing valid → defaul
     assert.deepEqual(p.coverageCurve, [[3.2, 0], [5, 15]]);
     const q = normalizePeelSupportParams({ coverageCurve: [[-1, -1]] });
     assert.deepEqual(q.coverageCurve, d.coverageCurve);
+});
+
+test('even spread: per-level radius, clamped and defaulted; steeper undersides reach further', () => {
+    const d = normalizePeelSupportParams();
+    assert.deepEqual(d.spreadRadiusMm, { light: 4.5, medium: 4, heavy: 3.5 });
+    // Settings saved before the rule existed get the defaults.
+    assert.deepEqual(normalizePeelSupportParams({ holdLevel: 'light' }).spreadRadiusMm, d.spreadRadiusMm);
+    const p = normalizePeelSupportParams({ holdLevel: 'light', spreadRadiusMm: { light: 0.1, medium: 6, heavy: Number.NaN } });
+    assert.deepEqual(p.spreadRadiusMm, { light: 1.5, medium: 6, heavy: 3.5 });
+    assert.ok(Math.abs(spreadReach(p, 0) - 1.5) < 1e-9);
+    assert.ok(Math.abs(spreadReach(p, 60) - 1.5 * Math.SQRT2) < 1e-9);
 });

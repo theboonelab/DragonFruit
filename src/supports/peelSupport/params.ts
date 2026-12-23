@@ -72,6 +72,13 @@ export interface PeelSupportParams {
     minBridgeSpanMm: number;
     /** Support curve: [r mm, dz mm] pairs, dz ascending. */
     coverageCurve: Array<[number, number]>;
+    /**
+     * Even spread: the farthest an underside may be from a tip printed before it, per hold
+     * level (3D, on a level underside; a slope of angle a reaches 1 / sqrt(cos a) further).
+     */
+    spreadRadiusMm: Record<HoldLevel, number>;
+    /** Undersides steeper than this (from level) are walls: they need no tips of their own. */
+    spreadAngleDeg: number;
     minTipSpacingMm: number;
     suctionVoidFactor: number;
     braceHeightMm: number;
@@ -109,6 +116,8 @@ export function createDefaultPeelSupportParams(): PeelSupportParams {
         partGreenStrengthNPerMm2: 5,
         minBridgeSpanMm: 1.5,
         coverageCurve: [[3.2, 0], [4.0, 3.9], [5.0, 15], [6.0, 40]],
+        spreadRadiusMm: { light: 4.5, medium: 4, heavy: 3.5 },
+        spreadAngleDeg: 60,
         minTipSpacingMm: 1.0,
         suctionVoidFactor: 1.0,
         braceHeightMm: 15,
@@ -122,6 +131,7 @@ export function createDefaultPeelSupportParams(): PeelSupportParams {
 export const PEEL_SUPPORT_CONSTRAINTS = {
     tipHoldAreaMm2: { min: 0.5, max: 100 },
     safetyFactor: { min: 1, max: 5 },
+    spreadRadiusMm: { min: 1.5, max: 50 },
     maxBridgeSpanMm: { min: 1, max: 20 },
     maxOverhangMm: { min: 0.5, max: 10 },
     selfSupportAngleDeg: { min: 5, max: 80 },
@@ -138,6 +148,7 @@ export const PEEL_SUPPORT_ADVANCED_CONSTRAINTS = {
     shaftSlenderness: { min: 1, max: 200 },
     partGreenStrengthNPerMm2: { min: 0.01, max: 1000 },
     minBridgeSpanMm: { min: 0.1, max: 20 },
+    spreadAngleDeg: { min: 0, max: 85 },
     minTipSpacingMm: { min: 0.1, max: 20 },
     suctionVoidFactor: { min: 0, max: 10 },
     braceHeightMm: { min: 0, max: 1000 },
@@ -174,6 +185,12 @@ export function normalizePeelSupportParams(input?: Partial<PeelSupportParams> | 
         medium: clampNum(sf.medium, d.safetyFactors.medium, c.safetyFactor.min, c.safetyFactor.max),
         heavy: clampNum(sf.heavy, d.safetyFactors.heavy, c.safetyFactor.min, c.safetyFactor.max),
     };
+    const sr = { ...d.spreadRadiusMm, ...(input?.spreadRadiusMm ?? {}) };
+    p.spreadRadiusMm = {
+        light: clampNum(sr.light, d.spreadRadiusMm.light, c.spreadRadiusMm.min, c.spreadRadiusMm.max),
+        medium: clampNum(sr.medium, d.spreadRadiusMm.medium, c.spreadRadiusMm.min, c.spreadRadiusMm.max),
+        heavy: clampNum(sr.heavy, d.spreadRadiusMm.heavy, c.spreadRadiusMm.min, c.spreadRadiusMm.max),
+    };
     p.maxBridgeSpanMm = clampNum(p.maxBridgeSpanMm, d.maxBridgeSpanMm, c.maxBridgeSpanMm.min, c.maxBridgeSpanMm.max);
     p.maxOverhangMm = clampNum(p.maxOverhangMm, d.maxOverhangMm, c.maxOverhangMm.min, c.maxOverhangMm.max);
     p.selfSupportAngleDeg = clampNum(p.selfSupportAngleDeg, d.selfSupportAngleDeg, c.selfSupportAngleDeg.min, c.selfSupportAngleDeg.max);
@@ -198,6 +215,11 @@ export function normalizePeelSupportParams(input?: Partial<PeelSupportParams> | 
 /** The safety factor of the run's hold level. */
 export function safetyFactorOf(p: PeelSupportParams): number {
     return p.safetyFactors[p.holdLevel];
+}
+
+/** Even spread at the run's hold level: how far an underside of angle `angleDeg` may be from a tip (mm, 3D). */
+export function spreadReach(p: PeelSupportParams, angleDeg: number): number {
+    return p.spreadRadiusMm[p.holdLevel] / Math.sqrt(Math.max(0.05, Math.cos((angleDeg * Math.PI) / 180)));
 }
 
 /** Peel pressure at the run's lift speed (N/mm²): ref × clamp(lift / ref lift, 0.5, 2). */

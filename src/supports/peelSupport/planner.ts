@@ -1,31 +1,34 @@
 /**
  * Peel-aware support planner (SUPPORT-OVERVIEW.md §3, DEFINITIONS.md).
  *
- * Two walks over the layers, bottom to top:
+ * Three walks over the layers, bottom to top:
  *  1. geometric — P1 bridges, P2 islands, P3 cantilevers / bridge gaps (overhang
  *     depth D), P4 coverage; each tip is placed the moment it is chosen, so a spot
  *     no column can reach is refused and the next candidate is tried;
- *  2. force — P5 capacity, P6 balance, P7 necks, repeated until a round adds
+ *  2. even spread — every underside up to `spreadAngleDeg` has a tip printed before it
+ *     within the hold level's spread radius, so no height of the part hangs on tips
+ *     far below it;
+ *  3. force — P5 capacity, P6 balance, P7 necks, repeated until a round adds
  *     nothing or `maxRounds` is reached.
  * Placement goes through a `TipPlacer` (the stock router in the app, an ideal
  * placer in tests). Deterministic: every loop runs in index order.
  */
 import {
-    colOfX, layerMidZ, layerOfZ, paintLayer, pixelCenterX, pixelCenterY, rasterizeSoup, rowOfY,
+    colOfX, distanceToLayer, layerMidZ, layerOfZ, paintLayer, pixelCenterX, pixelCenterY, rasterizeSoup, rowOfY,
     type LayerStack,
 } from './layerStack';
 import { bodyAt, buildLayerGraph, regionAtPixel, type LayerGraph } from './layerGraph';
 import { meshMinima, rasterizeDownFacing, type MeshMinimum, type SurfaceRaster } from './surfaceRaster';
 import {
-    contactArea, coverageRadius, finerStyle, nearestStyle, peelPressure, safetyFactorOf, styleContactMm, tipCapacity, tipStrength,
+    contactArea, coverageRadius, finerStyle, nearestStyle, peelPressure, safetyFactorOf, spreadReach, styleContactMm, tipCapacity, tipStrength,
     STYLE_MATCH_TOLERANCE_MM, SUPPORT_STYLES, type PeelSupportParams, type SupportStyle,
 } from './params';
 import {
     addAnchor, emptySums, pixelInertia, stressAt, stressField, tipInertia, tipPeakStress, type AnchorSums, type StressField,
 } from './balance';
 
-export type PassId = 'existing' | 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'P6' | 'P7';
-export const PASS_IDS: PassId[] = ['existing', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7'];
+export type PassId = 'existing' | 'P1' | 'P2' | 'P3' | 'P4' | 'spread' | 'P5' | 'P6' | 'P7';
+export const PASS_IDS: PassId[] = ['existing', 'P1', 'P2', 'P3', 'P4', 'spread', 'P5', 'P6', 'P7'];
 
 export interface InputTip {
     id: string; x: number; y: number; z: number; contactDiameterMm: number; grounded: boolean;
@@ -137,7 +140,7 @@ export interface PeelPlanner {
     run(): PeelPlanResult;
     /** Count the built contacts from now on (diameters, culled and re-placed columns). */
     applyBuilt(contacts: BuiltContact[]): ReadBack;
-    /** Re-run the force passes (≤ maxRounds); returns the number of tips added. */
+    /** Re-run the spread pass (a culled column leaves a gap) and the force passes (≤ maxRounds); returns the number of tips added. */
     forceRounds(): number;
     result(): PeelPlanResult;
 }
@@ -171,6 +174,8 @@ interface Patch {
 }
 
 const SQRT2 = Math.SQRT2;
+/** P6 trades this much of a spot's effect at most for open surface around it. */
+const OPEN_SPOT_GAIN = 0.5;
 
 class MinHeap {
     private d: number[] = [];
@@ -300,12 +305,14 @@ class Planner {
             });
         }
         this.geometricWalk();
+        const ts = performance.now();
+        this.spreadWalk();
         const t3 = performance.now();
         this.forceWalk();
         const t4 = performance.now();
         this.stats.layers = s.layerCount;
         this.stats.timingsMs = {
-            raster: t1 - t0, graph: t2 - t1, geometric: t3 - t2, force: t4 - t3, total: t4 - t0,
+            raster: t1 - t0, graph: t2 - t1, geometric: ts - t2, spread: t3 - ts, force: t4 - t3, total: t4 - t0,
         };
         return this.result();
     }
@@ -314,10 +321,11 @@ class Planner {
         return { tips: this.tips, unsatisfiable: this.unsat, stats: this.stats, stack: this.stack };
     }
 
-    /** Re-run the force passes after a read-back; returns tips added. */
+    /** Re-run the spread and force passes after a read-back; returns tips added. */
     forceRounds(): number {
         const before = this.tips.length;
         const t0 = performance.now();
+        this.spreadWalk();
         this.forceWalk();
         this.stats.timingsMs.force = (this.stats.timingsMs.force ?? 0) + performance.now() - t0;
         return Math.max(0, this.tips.length - before);
@@ -1262,6 +1270,118 @@ class Planner {
         }
     }
 
+    // ── Even spread ──────────────────────────────────────────────────────
+
+    /** Spots where no column could reach a spread tip: retried 1 mm further on, not in every layer. */
+    private spreadRefused: Array<[number, number, number]> = [];
+    private plateDistance: Float32Array | null = null;
+
+    /**
+     * DEFINITIONS.md (i). Bottom to top: an underside pixel farther than `spreadReach` (3D)
+     * from every tip its body already stands on, and from the plate when the part sits on
+     * it, gets a tip; the pixel farthest past its reach first.
+     */
+    private spreadWalk(): void {
+        const s = this.stack, p = this.p;
+        const maxAngle = Math.min(p.spreadAngleDeg, p.maxCandidateAngleDeg);
+        const maxReach = spreadReach(p, maxAngle);
+        if (s.onPlate && !this.plateDistance) this.plateDistance = distanceToLayer(s, 0);
+        for (let k = s.onPlate ? 1 : 0; k < s.layerCount; k++) {
+            if (this.onProgress && k % 50 === 0) this.onProgress('Peel supports: even spread', k, s.layerCount);
+            const sl = this.surf.layers[k];
+            const zk = layerMidZ(s, k);
+            const plateNear = this.plateDistance !== null && zk - s.zBaseMm <= maxReach;
+            const byBody = new Map<number, number[]>();
+            for (let i = 0; i < sl.pix.length; i++) {
+                if (sl.angle[i] >= maxAngle) continue;
+                const r = (sl.pix[i] / this.W) | 0;
+                const region = regionAtPixel(this.g, k, sl.pix[i] - r * this.W, r);
+                // Solid right below: a face inside the part (overlapping shells), not an underside.
+                if (region < 0 || regionAtPixel(this.g, k - 1, sl.pix[i] - r * this.W, r) >= 0) continue;
+                if (plateNear && Math.hypot(this.plateDistance![sl.pix[i]], sl.z[i] - s.zBaseMm) <= spreadReach(p, sl.angle[i])) continue;
+                const body = bodyAt(this.g, region, k);
+                const list = byBody.get(body);
+                if (list) list.push(i); else byBody.set(body, [i]);
+            }
+            for (const [body, items] of byBody) this.spreadBody(k, body, items, zk, maxReach);
+        }
+    }
+
+    private spreadBody(k: number, body: number, items: number[], zk: number, maxReach: number): void {
+        const sl = this.surf.layers[k];
+        const near = this.tips.filter((t) => t.layer >= 0 && t.layer <= k && zk - t.z <= maxReach + 0.1 && bodyAt(this.g, t.region, k) === body);
+        // Uncovered pixels with how far past their reach they are (ratio > 1).
+        const open: Array<{ i: number; x: number; y: number; z: number; reach: number; ratio: number }> = [];
+        for (const i of items) {
+            const [x, y] = this.pixXY(sl.pix[i]);
+            const z = sl.z[i], reach = spreadReach(this.p, sl.angle[i]);
+            let d2 = Infinity;
+            for (const t of near) {
+                d2 = Math.min(d2, (t.x - x) ** 2 + (t.y - y) ** 2 + (t.z - z) ** 2);
+                if (d2 <= reach * reach) break;
+            }
+            if (d2 <= reach * reach) continue;
+            if (this.spreadRefused.some(([a, b, c]) => (a - x) ** 2 + (b - y) ** 2 + (c - z) ** 2 < 1)) continue;
+            open.push({ i, x, y, z, reach, ratio: Math.sqrt(d2) / reach });
+        }
+        while (open.length > 0) {
+            let b = 0;
+            for (let j = 1; j < open.length; j++) if (open[j].ratio > open[b].ratio + 1e-9) b = j;
+            const at = open[b];
+            const t = this.placeSpread(k, at, items);
+            if (!t) {
+                this.spreadRefused.push([at.x, at.y, at.z]);
+                for (let j = open.length - 1; j >= 0; j--) {
+                    if ((open[j].x - at.x) ** 2 + (open[j].y - at.y) ** 2 + (open[j].z - at.z) ** 2 < 1) open.splice(j, 1);
+                }
+                continue;
+            }
+            for (let j = open.length - 1; j >= 0; j--) {
+                const o = open[j];
+                const d = Math.sqrt((o.x - t.x) ** 2 + (o.y - t.y) ** 2 + (o.z - t.z) ** 2);
+                if (d <= o.reach) open.splice(j, 1);
+                else o.ratio = Math.min(o.ratio, d / o.reach);
+            }
+        }
+    }
+
+    /** A tip at the spot, or at the nearest underside pixel of this layer that still covers it. */
+    private placeSpread(k: number, at: { x: number; y: number; z: number; reach: number }, items: number[]): PlanTip | null {
+        const sl = this.surf.layers[k];
+        const lim = Math.min(0.6 * at.reach, 2.5);
+        const spots: Array<{ i: number; x: number; y: number; d2: number }> = [];
+        for (const i of items) {
+            const [x, y] = this.pixXY(sl.pix[i]);
+            const d2 = (x - at.x) ** 2 + (y - at.y) ** 2 + (sl.z[i] - at.z) ** 2;
+            if (d2 <= lim * lim) spots.push({ i, x, y, d2 });
+        }
+        spots.sort((a, b) => a.d2 - b.d2 || a.i - b.i);
+        // Whole contact on the surface first, then any spot.
+        let tries = 0;
+        for (const whole of [true, false]) {
+            for (const e of spots) {
+                if (tries >= 16) return null;
+                const z = sl.z[e.i];
+                if (this.contactFits(k, sl.pix[e.i], sl.angle[e.i]) !== whole || !this.spotFree(e.x, e.y, z)) continue;
+                tries++;
+                const n = this.surf.normals, t3 = sl.tri[e.i] * 3;
+                const t = this.tryPlace(e.x, e.y, z, [n[t3], n[t3 + 1], n[t3 + 2]], k, 'spread');
+                if (t) return t;
+            }
+        }
+        return null;
+    }
+
+    /** Does a tip's contact lie wholly on this slope? Tested in the layer where the slope has grown past it. */
+    private contactFits(k: number, pix: number, angleDeg: number): boolean {
+        const grow = Math.ceil(((this.dRun / 2 + 0.1) * Math.tan((angleDeg * Math.PI) / 180)) / this.h);
+        const kk = Math.min(this.stack.layerCount - 1, k + grow);
+        const r = (pix / this.W) | 0, c = pix - r * this.W;
+        const o = this.insetOffsets;
+        for (let i = 0; i < o.length; i += 2) if (regionAtPixel(this.g, kk, c + o[i + 1], r + o[i]) < 0) return false;
+        return true;
+    }
+
     // ── Candidate pool for the force passes ──────────────────────────────
 
     private collectCandidates(k: number): void {
@@ -1576,34 +1696,60 @@ class Planner {
      * "lowest peak utilisation including the new tip" instead drifts to one side: a tip placed where
      * the pull is worst carries the most itself, so that rule picks one beside it, which moves the
      * anchors' centre further sideways, and the next pick lands on the same side again.
+     *
+     * Among spots nearly as good (`OPEN_SPOT_GAIN` of the best one's shift), one with open surface
+     * around it wins, so the extra tips even the part out instead of piling up where the pull is.
+     * Only nearly as good: a worse spot taken for its room uses up the few that can balance the part.
      */
+    /** Distance (mm, 3D) from a candidate to the nearest tip of any body. */
+    private roomAt(c: Candidate): number {
+        let d2 = Infinity;
+        for (const t of this.tips) d2 = Math.min(d2, (t.x - c.x) ** 2 + (t.y - c.y) ** 2 + (t.z - c.z) ** 2);
+        return Math.sqrt(d2);
+    }
+
     private addBalance(k: number, body: number, ld: { F: number; x: number; y: number }, tips: PlanTip[], plates: number[], sums: AnchorSums, uNow: number): boolean {
         const pool = this.pool(k, body);
         if (pool.length === 0) return false;
         const f0 = stressField(sums, ld.F, ld.x, ld.y)!;
         const gl = Math.hypot(f0.beta, f0.gamma) || 1;
         const gx = f0.beta / gl, gy = f0.gamma / gl;
+        const openMm = 0.5 * this.p.spreadRadiusMm[this.p.holdLevel];
+        const room = new Map(pool.map((ci) => [ci, Math.min(openMm, this.roomAt(this.candidates[ci]))]));
         const byProj = [...pool].sort((a, b) => {
             const ca = this.candidates[a], cb = this.candidates[b];
             return ((cb.x - f0.cx) * gx + (cb.y - f0.cy) * gy) - ((ca.x - f0.cx) * gx + (ca.y - f0.cy) * gy) || a - b;
-        }).slice(0, 200);
+        });
         const byLoad = [...pool].sort((a, b) => {
             const ca = this.candidates[a], cb = this.candidates[b];
             return ((ca.x - ld.x) ** 2 + (ca.y - ld.y) ** 2) - ((cb.x - ld.x) ** 2 + (cb.y - ld.y) ** 2) || a - b;
-        }).slice(0, 100);
-        const shortlist = [...new Set([...byProj, ...byLoad])];
+        });
+        const isOpen = (ci: number) => room.get(ci)! >= openMm;
+        const shortlist = [...new Set([
+            ...byProj.slice(0, 200), ...byLoad.slice(0, 100),
+            ...byProj.filter(isOpen).slice(0, 100), ...byLoad.filter(isOpen).slice(0, 50),
+        ])];
         const a = contactArea(this.dRun);
-        const scored: { ci: number; offset: number }[] = [];
+        const scored: { ci: number; offset: number; room: number }[] = [];
         for (const ci of shortlist) {
             const c = this.candidates[ci];
             const s2: AnchorSums = { ...sums };
             addAnchor(s2, a, c.x, c.y, tipInertia(a));
             const f = stressField(s2, ld.F, ld.x, ld.y)!;
             if (this.maxU(f, tips, plates).u >= uNow - 1e-6) continue;
-            scored.push({ ci, offset: Math.hypot(ld.x - f.cx, ld.y - f.cy) });
+            scored.push({ ci, offset: Math.hypot(ld.x - f.cx, ld.y - f.cy), room: room.get(ci)! });
         }
         scored.sort((p, q) => p.offset - q.offset || p.ci - q.ci);
-        for (const e of scored) if (this.placeCandidate(e.ci, 'P6')) return true;
+        const now = Math.hypot(ld.x - f0.cx, ld.y - f0.cy);
+        while (scored.length > 0) {
+            const reach = now - OPEN_SPOT_GAIN * (now - scored[0].offset);
+            let pick = 0;
+            for (let i = 1; i < scored.length && scored[i].offset <= reach; i++) {
+                if (scored[i].room > scored[pick].room + 1e-6) pick = i;
+            }
+            if (this.placeCandidate(scored[pick].ci, 'P6')) return true;
+            scored.splice(pick, 1);
+        }
         return false;
     }
 

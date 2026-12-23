@@ -7,6 +7,7 @@
 import type { MessageDescriptor } from '@lingui/core';
 import type { SupportState } from '../types';
 import { collectCascade, groupByCollection } from '../supportCascade';
+import { SUPPORT_TYPES } from '../supportTypeRegistry';
 import { modelCascadeSeeds } from '../PlacementLogic/SupportModelLinker';
 import { getSnapshot, removeSupportEntitiesForModel } from '../state';
 import { captureSupportEditSnapshot, pushSupportEditHistory } from '../history/supportEditHistory';
@@ -30,7 +31,18 @@ export function stateWithoutModelSupports(state: SupportState, modelId: string):
     const seeds = modelCascadeSeeds({ collections: state, modelIds: [modelId] })
         .filter((seed) => (state[seed.collection] as Record<string, unknown>)[seed.id]);
     if (seeds.length === 0) return { state, removed: 0 };
-    const doomed = collectCascade(state, seeds);
+    return { state: withoutDoomed(state, collectCascade(state, seeds)), removed: seeds.length };
+}
+
+/** The state without these support entities, and without what depends on them (the store's cascade). */
+export function stateWithoutEntities(state: SupportState, ids: readonly string[]): SupportState {
+    const want = new Set(ids);
+    const seeds = SUPPORT_TYPES.flatMap((d) => Object.keys((state[d.location.key] ?? {}) as Record<string, unknown>)
+        .filter((id) => want.has(id)).map((id) => ({ collection: d.location.key, id })));
+    return seeds.length === 0 ? state : withoutDoomed(state, collectCascade(state, seeds));
+}
+
+function withoutDoomed(state: SupportState, doomed: ReadonlySet<string>): SupportState {
     const next: Record<string, unknown> = { ...state };
     for (const [key, ids] of groupByCollection(doomed)) {
         const record = { ...(state[key] as Record<string, unknown>) };
@@ -41,7 +53,7 @@ export function stateWithoutModelSupports(state: SupportState, modelId: string):
         next.selectedId = null;
         next.selectedCategory = null;
     }
-    return { state: next as unknown as SupportState, removed: seeds.length };
+    return next as unknown as SupportState;
 }
 
 /**
