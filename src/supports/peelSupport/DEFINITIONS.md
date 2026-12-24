@@ -182,8 +182,10 @@ ledge growing off older material is measured from that material).
   4-connected non-solid component of layer k−1 that shares a pixel with it is a
   sealed hole (none sharing → sealed: a floor). A sealed hole is reported (chain
   of sealed holes linked through shared pixels across layers = one cup: first and
-  last layer, max area, its centroid) with "add a vent hole ≥ 2.5–3.5 mm". Not a
-  violation by itself; its area is in the load.
+  last layer, max area, its centroid) with "add a vent hole ≥ 2.5–3.5 mm"; a cup on
+  one layer of at most `SPECK_ISLAND_MAX_MM2` (a pinhole) stays in the report, and the
+  summary folds all pinholes into one note. Not a violation by itself; its area is in
+  the load.
 - **(i) Even spread**: every **underside pixel** of layer k — a surface pixel with
   α < spread_angle, solid in layer k and not solid in layer k−1 (solid below = a face
   inside overlapping solids) — has, within reach(α) = spread_radius[holdLevel] /
@@ -216,4 +218,4 @@ contact area (report only), tip counts, unattached tips, and the planner's
 `unsatisfiable` list when given. Summary order: verdict (safe / not safe, number of
 problems); lowest safety margin and where; layers that cannot be made safe →
 "reorient the part"; uneven spread (warning); specks (note); suction cups → "add a
-vent hole ≥ 2.5–3.5 mm"; weak necks; peak pull vs plate contact area.
+vent hole ≥ 2.5–3.5 mm"; pinholes (note); weak necks; peak pull vs plate contact area.
