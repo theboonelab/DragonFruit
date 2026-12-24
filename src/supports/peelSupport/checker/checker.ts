@@ -1235,7 +1235,13 @@ export function checkerSummary(report: CheckerReport): string {
         const largest = Math.max(...report.specks.map((x) => x.areaMm2));
         lines.push(`Specks (note) in ${report.specks.length} ${report.specks.length === 1 ? 'place' : 'places'}: up to ${largest.toFixed(2)} mm² start in mid-air and join the part in the next layer; too small to matter`);
     }
-    for (const c of report.suctionCups) lines.push(c.text);
+    const pinhole = (c: SuctionCup) => c.firstLayer === c.lastLayer && c.maxAreaMm2 <= SPECK_ISLAND_MAX_MM2 + 1e-9;
+    for (const c of report.suctionCups) if (!pinhole(c)) lines.push(c.text);
+    const pins = report.suctionCups.filter(pinhole);
+    if (pins.length > 0) {
+        const largest = Math.max(...pins.map((c) => c.maxAreaMm2));
+        lines.push(`Pinholes (note) in ${pins.length} ${pins.length === 1 ? 'place' : 'places'}: sealed holes up to ${largest.toFixed(2)} mm² on one layer; too small to need a vent`);
+    }
     if (report.counts.g > 0) lines.push(countLine(report, 'g'));
     lines.push(`Peak pull ${report.peakForceN.toFixed(1)} N at layer ${report.peakForceLayer}`);
     lines.push(plateContactLine(report.plateContact));

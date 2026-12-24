@@ -281,6 +281,18 @@ test('sub-pixel low point: a speck when its next layer is part of the body, a pr
     assert.equal(apart.specks.length, 0);
 });
 
+test('pinhole: a sealed hole of a speck\'s size on one layer is one note, not a suction cup line', () => {
+    // Rows 1–3, cols 2–11; a one-pixel hole at row 2, col 6 on the given layers.
+    const solid = [1, 2, 12, 2, 2, 12, 3, 2, 12], holed = [1, 2, 12, 2, 2, 6, 2, 7, 12, 3, 2, 12];
+    const run = (layers: number[][]) => runChecker({ positions: new Float32Array(0), stack: synthetic(layers), tips: [], params });
+    const pin = run([solid, holed, solid]);
+    assert.equal(pin.suctionCups.length, 1);
+    const s = checkerSummary(pin);
+    assert.doesNotMatch(s, /Suction cup/);
+    assert.match(s, /\nPinholes \(note\) in 1 place: sealed holes up to 0\.01 mm² on one layer; too small to need a vent\n/);
+    assert.match(checkerSummary(run([solid, holed, holed, solid])), /\nSuction cup at .* add a vent hole ≥ 2\.5–3\.5 mm\n/);
+});
+
 test('dimple floor: the lowest point of a pit in the top is no low point; a needle apex still is', () => {
     // Raised cylinder with a shallow conical pit in its top, apex at z 7.78.
     const dimpled = lathe([[0, 5], [3, 5], [3, 8], [2, 8], [0, 7.78]]);
